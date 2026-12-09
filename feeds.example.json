@@ -1,0 +1,8 @@
+[
+  {
+    "id": "local-catalog",
+    "name": "Example Static Catalog",
+    "url": "https://example.org/catalog.json",
+    "cache_ttl": "6h"
+  }
+]

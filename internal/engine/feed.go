@@ -1,0 +1,334 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxFeedBytes        = 64 << 20
+	defaultFeedCacheTTL = 6 * time.Hour
+	feedSyncTimeout     = 45 * time.Second
+)
+
+type feedCacheMeta struct {
+	URL          string    `json:"url"`
+	ETag         string    `json:"etag,omitempty"`
+	LastModified string    `json:"last_modified,omitempty"`
+	FetchedAt    time.Time `json:"fetched_at"`
+}
+
+// LoadFeedsFile loads and validates feeds.json. When mustExist is true, missing files return an error.
+func LoadFeedsFile(path string, mustExist bool) ([]FeedSource, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !mustExist {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var feeds []FeedSource
+	if err := json.Unmarshal(b, &feeds); err != nil {
+		return nil, fmt.Errorf("decode feeds %s: %w", path, err)
+	}
+	for i := range feeds {
+		feeds[i].ID = strings.TrimSpace(feeds[i].ID)
+		feeds[i].Name = strings.TrimSpace(feeds[i].Name)
+		feeds[i].URL = strings.TrimSpace(feeds[i].URL)
+		if feeds[i].URL == "" {
+			return nil, fmt.Errorf("feeds[%d]: url is required", i)
+		}
+		if ttlStr := strings.TrimSpace(feeds[i].CacheTTL); ttlStr != "" {
+			d, err := time.ParseDuration(ttlStr)
+			if err != nil || d < 0 {
+				return nil, fmt.Errorf("feeds[%d]: invalid cache_ttl %q", i, feeds[i].CacheTTL)
+			}
+		}
+	}
+	return feeds, nil
+}
+
+func (e *Engine) getFeedLock(key string) *sync.Mutex {
+	actual, _ := e.feedLocks.LoadOrStore(key, &sync.Mutex{})
+	return actual.(*sync.Mutex)
+}
+
+func (e *Engine) SearchFeed(ctx context.Context, src FeedSource, cacheDir string, q SearchQuery, scanCap int) ([]Item, string, error) {
+	items, warns, err := e.SearchFeedWithWarnings(ctx, src, cacheDir, q, scanCap)
+	return items, strings.Join(warns, "; "), err
+}
+
+func (e *Engine) SearchFeedWithWarnings(ctx context.Context, src FeedSource, cacheDir string, q SearchQuery, scanCap int) ([]Item, []string, error) {
+	sourceID := src.ID
+	if sourceID == "" {
+		sourceID = src.Name
+	}
+
+	if !isHTTPURL(src.URL) {
+		f, err := os.Open(src.URL)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer f.Close()
+		items, parseWarns, err := StreamSearchFeedWithWarnings(f, sourceID, q, scanCap)
+		return items, parseWarns, err
+	}
+
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+
+	key := feedCacheKey(src.URL)
+	mu := e.getFeedLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dataPath := filepath.Join(cacheDir, key+".json")
+	metaPath := filepath.Join(cacheDir, key+".meta.json")
+
+	meta := readFeedMeta(metaPath)
+	ttl := parseFeedTTL(src.CacheTTL)
+
+	var syncErr error
+	_, statErr := os.Stat(dataPath)
+	cacheFresh := statErr == nil && !meta.FetchedAt.IsZero() && ttl > 0 && time.Since(meta.FetchedAt) < ttl
+	if !cacheFresh {
+		syncErr = e.syncRemoteFeed(ctx, src.URL, dataPath, metaPath, meta)
+	}
+
+	f, openErr := os.Open(dataPath)
+	if openErr != nil {
+		if syncErr != nil {
+			return nil, nil, syncErr
+		}
+		return nil, nil, openErr
+	}
+	defer f.Close()
+
+	items, parseWarns, parseErr := StreamSearchFeedWithWarnings(f, sourceID, q, scanCap)
+	if parseErr != nil {
+		return nil, nil, parseErr
+	}
+
+	var warnings []string
+	if syncErr != nil {
+		for i := range items {
+			items[i].Stale = true
+		}
+		warnings = append(warnings, fmt.Sprintf("served stale cache (sync failed: %v)", syncErr))
+	}
+	warnings = append(warnings, parseWarns...)
+	return items, warnings, nil
+}
+
+func isHTTPURL(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+func parseFeedTTL(raw string) time.Duration {
+	if strings.TrimSpace(raw) == "" {
+		return defaultFeedCacheTTL
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		return d
+	}
+	return defaultFeedCacheTTL
+}
+
+func (e *Engine) syncRemoteFeed(ctx context.Context, feedURL, dataPath, metaPath string, meta feedCacheMeta) error {
+	reqCtx, cancel := context.WithTimeout(ctx, feedSyncTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, feedURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", UserAgent())
+	if _, err := os.Stat(dataPath); err == nil {
+		if meta.ETag != "" {
+			req.Header.Set("If-None-Match", meta.ETag)
+		}
+		if meta.LastModified != "" {
+			req.Header.Set("If-Modified-Since", meta.LastModified)
+		}
+	}
+
+	resp, err := e.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		meta.URL = feedURL
+		meta.FetchedAt = time.Now().UTC()
+		metaBytes, _ := json.MarshalIndent(meta, "", "  ")
+		_ = writeFileAtomic(metaPath, metaBytes)
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("feed http status %d", resp.StatusCode)
+	}
+
+	if err := writeFileAtomicFromReader(dataPath, resp.Body, maxFeedBytes); err != nil {
+		return err
+	}
+
+	newMeta := feedCacheMeta{
+		URL:          feedURL,
+		ETag:         resp.Header.Get("ETag"),
+		LastModified: resp.Header.Get("Last-Modified"),
+		FetchedAt:    time.Now().UTC(),
+	}
+	metaBytes, _ := json.MarshalIndent(newMeta, "", "  ")
+	_ = writeFileAtomic(metaPath, metaBytes)
+	return nil
+}
+
+func feedCacheKey(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	return hex.EncodeToString(sum[:12])
+}
+
+func readFeedMeta(path string) feedCacheMeta {
+	var m feedCacheMeta
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+func writeFileAtomicFromReader(target string, r io.Reader, limit int64) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".pkgdex-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	n, err := io.Copy(tmp, io.LimitReader(r, limit+1))
+	if err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if n > limit {
+		_ = tmp.Close()
+		return fmt.Errorf("feed exceeds %d bytes limit", limit)
+	}
+	if err := validateJSONStream(tmp, n); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// validateJSONStream validates a single complete JSON object or array in O(1) memory before replacing a cached feed.
+func validateJSONStream(f *os.File, size int64) error {
+	if size < 2 {
+		return errors.New("feed payload is empty or truncated")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// Skip optional UTF-8 BOM
+	var bom [3]byte
+	n, _ := f.Read(bom[:])
+	if !(n == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+
+	dec := json.NewDecoder(f)
+	firstTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("feed payload is not valid JSON: %w", err)
+	}
+	firstDelim, ok := firstTok.(json.Delim)
+	if !ok || (firstDelim != '{' && firstDelim != '[') {
+		return errors.New("feed payload root must be a JSON object or array")
+	}
+
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("feed payload is truncated JSON (unclosed container)")
+			}
+			return fmt.Errorf("feed payload is corrupt or truncated JSON: %w", err)
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+
+	// Reject concatenated JSON documents or trailing garbage after the root value.
+	if extra, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("feed payload has trailing corrupt data: %w", err)
+		}
+		return fmt.Errorf("feed payload contains unexpected trailing JSON token %v", extra)
+	}
+	return nil
+}
+
+func writeFileAtomic(target string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".pkgdex-meta-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

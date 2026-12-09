@@ -1,0 +1,6 @@
+pkgdex
+pkgdex.exe
+*.exe
+*.test
+*.out
+.pkgdex-cache/
