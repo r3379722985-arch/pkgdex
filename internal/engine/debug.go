@@ -90,34 +90,11 @@ func traceHTML(body []byte, rule *CompiledRule, fctx FilterContext, maxRows int,
 	}
 
 	for i, row := range rows {
-		rt := RowTrace{Index: i}
-		for _, name := range rule.FieldOrder {
-			cf := rule.Fields[name]
-			var nodes []*html.Node
-			if cf.Selector == nil {
-				nodes = []*html.Node{row}
-			} else if cf.Spec.Multiple {
-				nodes = cascadia.QueryAll(row, cf.Selector)
-			} else if n := cascadia.Query(row, cf.Selector); n != nil {
-				nodes = []*html.Node{n}
-			}
-
-			var raws []string
-			for _, n := range nodes {
-				if cf.Spec.Attribute != "" {
-					raws = append(raws, extractNodeAttr(n, cf.Spec.Attribute))
-				} else {
-					raws = append(raws, extractNodeText(n, cf.RemoveSelector))
-				}
-			}
-			ft, err := traceFieldValues(name, raws, cf, fctx)
-			if err != nil {
-				return err
-			}
-			if ft.Skipped && rt.SkipReason == "" {
-				rt.SkipReason = fmt.Sprintf("required field %q is empty", name)
-			}
-			rt.Fields = append(rt.Fields, ft)
+		rt, err := traceRow(i, rule, fctx, func(_ string, cf CompiledField) []string {
+			return extractHTMLRawValues(row, cf)
+		})
+		if err != nil {
+			return err
 		}
 		report.Rows = append(report.Rows, rt)
 	}
@@ -149,39 +126,39 @@ func traceJSON(body []byte, rule *CompiledRule, fctx FilterContext, maxRows int,
 
 	var ignoredFields map[string]int
 	for i, row := range arr {
-		rt := RowTrace{Index: i}
-		for _, name := range rule.FieldOrder {
-			cf := rule.Fields[name]
-			var raws []string
-			if cf.Spec.Path != "" {
-				fieldIgnored := false
-				for _, valNode := range lookupJSONPathAll(row, cf.Spec.Path) {
-					vals, ignored := stringifyJSONValueTrack(valNode)
-					if ignored {
-						fieldIgnored = true
-					}
-					raws = append(raws, vals...)
+		rt, err := traceRow(i, rule, fctx, func(name string, cf CompiledField) []string {
+			raws, ignored := extractJSONRawValuesTrack(row, cf.Spec.Path)
+			if ignored {
+				if ignoredFields == nil {
+					ignoredFields = make(map[string]int)
 				}
-				if fieldIgnored {
-					if ignoredFields == nil {
-						ignoredFields = make(map[string]int)
-					}
-					ignoredFields[name]++
-				}
+				ignoredFields[name]++
 			}
-			ft, err := traceFieldValues(name, raws, cf, fctx)
-			if err != nil {
-				return err
-			}
-			if ft.Skipped && rt.SkipReason == "" {
-				rt.SkipReason = fmt.Sprintf("required field %q is empty", name)
-			}
-			rt.Fields = append(rt.Fields, ft)
+			return raws
+		})
+		if err != nil {
+			return err
 		}
 		report.Rows = append(report.Rows, rt)
 	}
 	report.Warnings = append(report.Warnings, buildNestedFieldWarnings(ignoredFields, "row")...)
 	return nil
+}
+
+func traceRow(idx int, rule *CompiledRule, fctx FilterContext, getRaw func(string, CompiledField) []string) (RowTrace, error) {
+	rt := RowTrace{Index: idx}
+	for _, name := range rule.FieldOrder {
+		cf := rule.Fields[name]
+		ft, err := traceFieldValues(name, getRaw(name, cf), cf, fctx)
+		if err != nil {
+			return rt, err
+		}
+		if ft.Skipped && rt.SkipReason == "" {
+			rt.SkipReason = fmt.Sprintf("required field %q is empty", name)
+		}
+		rt.Fields = append(rt.Fields, ft)
+	}
+	return rt, nil
 }
 
 func traceFieldValues(name string, raws []string, cf CompiledField, fctx FilterContext) (FieldTrace, error) {

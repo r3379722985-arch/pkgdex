@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,6 +31,61 @@ var (
 	verTokenRe    = regexp.MustCompile(`\d+|[a-zA-Z]+`)
 )
 
+// SearchRequest configures a complete end-to-end search, optional liveness probe, and truncation.
+type SearchRequest struct {
+	Rules         []*CompiledRule
+	Feeds         []FeedSource
+	CacheDir      string
+	Query         SearchQuery
+	Concurrency   int
+	Limit         int
+	CheckLinks    bool
+	SearchTimeout time.Duration
+	CheckTimeout  time.Duration
+}
+
+// RunSearch executes SearchAll, optional batched link probing (with an independent timeout),
+// and result truncation in one shared pipeline used by CLI, MCP, and Mobile.
+func (e *Engine) RunSearch(ctx context.Context, req SearchRequest) SearchReport {
+	concurrency := req.Concurrency
+	if concurrency <= 0 {
+		concurrency = 6
+	}
+	searchTimeout := req.SearchTimeout
+	if searchTimeout <= 0 {
+		searchTimeout = 25 * time.Second
+	}
+	checkTimeout := req.CheckTimeout
+	if checkTimeout <= 0 {
+		checkTimeout = 15 * time.Second
+	}
+
+	searchCtx, cancelSearch := context.WithTimeout(ctx, searchTimeout)
+	report := e.SearchAll(searchCtx, req.Rules, req.Feeds, req.CacheDir, req.Query, concurrency, 0)
+	cancelSearch()
+
+	if ctx.Err() != nil {
+		if report.Items == nil {
+			report.Items = []Item{}
+		}
+		return report
+	}
+
+	if req.CheckLinks && len(report.Items) > 0 {
+		probeCtx, cancelProbe := context.WithTimeout(ctx, checkTimeout)
+		alive, dropped := e.FilterAliveLimit(probeCtx, report.Items, concurrency, req.Limit)
+		cancelProbe()
+		report.Items = alive
+		report.DroppedDead = dropped
+	} else if req.Limit > 0 && len(report.Items) > req.Limit {
+		report.Items = report.Items[:req.Limit]
+	}
+	if report.Items == nil {
+		report.Items = []Item{}
+	}
+	return report
+}
+
 func (e *Engine) SearchAll(
 	ctx context.Context,
 	rules []*CompiledRule,
@@ -46,6 +103,11 @@ func (e *Engine) SearchAll(
 	}
 	sem := make(chan struct{}, concurrency)
 
+	var breaker *CircuitBreaker
+	if !e.disableBreaker && cacheDir != "" {
+		breaker = LoadCircuitBreaker(cacheDir)
+	}
+
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
@@ -57,69 +119,65 @@ func (e *Engine) SearchAll(
 		srcWarns = append(srcWarns, SourceError{SourceID: "engine", Err: w})
 	}
 
-	for _, r := range rules {
-		rule := r
+	dispatch := func(sourceID, breakerKey string, fn func() ([]Item, []string, error)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if ok, rem, fails := breaker.Allow(breakerKey, time.Now()); !ok {
+				mu.Lock()
+				srcWarns = append(srcWarns, SourceError{
+					SourceID: sourceID,
+					Err:      fmt.Sprintf("circuit open: skipped for %s after %d consecutive failures", rem.Round(time.Second), fails),
+				})
+				mu.Unlock()
+				return
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
 				mu.Lock()
-				srcErrs = append(srcErrs, SourceError{SourceID: rule.Raw.ID, Err: ctx.Err().Error()})
+				srcErrs = append(srcErrs, SourceError{SourceID: sourceID, Err: ctx.Err().Error()})
 				mu.Unlock()
 				return
 			}
 
-			items, warns, err := e.ExecuteWithWarnings(ctx, rule, q)
+			items, warns, err := fn()
 			mu.Lock()
 			defer mu.Unlock()
 			for _, w := range warns {
-				srcWarns = append(srcWarns, SourceError{SourceID: rule.Raw.ID, Err: w})
+				srcWarns = append(srcWarns, SourceError{SourceID: sourceID, Err: w})
 			}
 			if err != nil {
-				srcErrs = append(srcErrs, SourceError{SourceID: rule.Raw.ID, Err: err.Error()})
+				if !errors.Is(err, context.Canceled) {
+					breaker.RecordFailure(breakerKey, time.Now())
+				}
+				srcErrs = append(srcErrs, SourceError{SourceID: sourceID, Err: err.Error()})
 				return
 			}
+			breaker.RecordSuccess(breakerKey)
 			all = append(all, items...)
 		}()
+	}
+
+	for _, r := range rules {
+		rule := r
+		dispatch(rule.Raw.ID, rule.Raw.ID, func() ([]Item, []string, error) {
+			return e.ExecuteWithWarnings(ctx, rule, q)
+		})
 	}
 
 	for _, f := range feeds {
 		feed := f
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			id := feed.ID
-			if id == "" {
-				id = feed.Name
-			}
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				mu.Lock()
-				srcErrs = append(srcErrs, SourceError{SourceID: id, Err: ctx.Err().Error()})
-				mu.Unlock()
-				return
-			}
-
-			items, warns, err := e.SearchFeedWithWarnings(ctx, feed, cacheDir, q, feedScanCap)
-			mu.Lock()
-			defer mu.Unlock()
-			for _, w := range warns {
-				srcWarns = append(srcWarns, SourceError{SourceID: id, Err: w})
-			}
-			if err != nil {
-				srcErrs = append(srcErrs, SourceError{SourceID: id, Err: err.Error()})
-				return
-			}
-			all = append(all, items...)
-		}()
+		id := firstNonEmpty(feed.ID, feed.Name)
+		breakerKey := "feed:" + firstNonEmpty(id, feedCacheKey(feed.URL))
+		dispatch(firstNonEmpty(id, feed.URL), breakerKey, func() ([]Item, []string, error) {
+			return e.SearchFeedWithWarnings(ctx, feed, cacheDir, q, feedScanCap)
+		})
 	}
 
 	wg.Wait()
+	_ = breaker.Save()
 
 	wantPlatform := normalizePlatformName(q.Platform)
 	if wantPlatform != "" {
@@ -165,6 +223,7 @@ func DeduplicateAndRank(items []Item, query string) []Item {
 		}
 		it.Platforms = normalizePlatformSlice(it.Platforms)
 		it.Arch = normalizeLowerSlice(it.Arch)
+		it.SHA256 = strings.ToLower(strings.TrimSpace(it.SHA256))
 
 		key := dedupKey(it)
 		if pos, exists := index[key]; exists {
@@ -313,7 +372,29 @@ func mergeItems(a, b Item) Item {
 }
 
 func appendUnique(dst []string, items ...string) []string {
-	seen := make(map[string]struct{}, len(dst))
+	if len(items) == 0 {
+		return dst
+	}
+	// Fast linear path avoids map allocation for typical small slices (platforms/arch/sources/URIs).
+	if len(dst)+len(items) <= 16 {
+		for _, v := range items {
+			if v == "" {
+				continue
+			}
+			found := false
+			for _, cur := range dst {
+				if cur == v {
+					found = true
+					break
+				}
+			}
+			if !found {
+				dst = append(dst, v)
+			}
+		}
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(items))
 	for _, v := range dst {
 		seen[v] = struct{}{}
 	}

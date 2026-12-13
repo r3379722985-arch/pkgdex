@@ -1,34 +1,40 @@
 # pkgdex
 
-Lightweight, declarative multi-source package & release meta-indexer written in pure Go (Go 1.22+).
+Lightweight, declarative multi-source package & release meta-indexer written in pure Go (Go 1.22+, zero bloat).
 
 ## Features
 
-- **Engine/Source Decoupling**: Zero hardcoded sites. Uses external `rules/*.yaml` (live HTML/JSON scraping) and `feeds.json` (static JSON index subscriptions: object `items`, Hydra `downloads`, or root JSON array).
-- **Fail-Fast Rule Compiler**: Pre-compiles CSS selector groups (`cascadia.ParseGroup`), RE2 regexes, and 9 pure filters (`trim`, `trim_prefix`, `trim_suffix`, `lower`, `replace`, `regex`, `abs_url`, `date`, `html_unescape`).
-- **Security & Network Hygiene**:
-  - Connect-time SSRF guard (`net.Dialer.ControlContext`) for direct connections + DNS & legacy numeric IP guard on proxy paths (compatible with local proxies and Fake-IP TUN `198.18.0.0/15`; note that proxy-path DNS checks have an inherent TOCTOU gap because proxies resolve targets independently).
-  - Per-rule scoped `${ENV}` expansion: rule `foo-bar` may only read `PKGDEX_FOO_BAR_*` by default; extra vars require explicit `-allow-env ruleID:VAR`. Env-expanded headers are stripped on cross-host redirects and HTTPS-to-HTTP downgrades.
-  - Auto HTML charset decoding (`GBK`/`GB18030`/`Shift-JIS` -> UTF-8, 8 MiB raw / 16 MiB decoded cap), controllable retries (`max_retries: 0` disables retries), and `Retry-After` backoff on 408/425/429/500/502/503/504.
-- **Constant-Memory Feed Scanner**: Streaming `json.Decoder` with optional UTF-8 BOM skipping, early stop, local TTL + `ETag`/`Last-Modified` 304 cache (64 MiB / 45s sync cap), streaming JSON validation (truncation & trailing data checks), and explicit stale-cache / schema-mismatch warnings.
-- **Diagnostics & Link Probing**: `pkgdex debug` traces every field/filter step; `pkgdex search -check` probes in ranked batches with an independent `-check-timeout` before `-limit` truncation, keeps `429/5xx` unknowns, and falls back to `page_url`.
-
-## Rule & Filter Notes
-
-- **Query filtering**: Live YAML rules forward `{{.Query}}` to the upstream site without client-side post-filtering; static JSON feeds perform local substring matching.
-- **JSON `rows.path`**: Supports nested paths and wildcards (e.g. `groups.*.items` flattens items across all matched groups).
-- **`trim` vs `trim_prefix`/`trim_suffix`**: `trim` uses cutset semantics (`strings.Trim`); use `trim_prefix`/`trim_suffix` for exact substrings.
-- **`abs_url`**: Resolves relative URLs, keeps `http://`, `https://`, and `magnet:`, and clears unsafe/malformed values.
+- **Engine/Source Decoupling**: External `rules/*.yaml` (1-stage & 2-stage `detail` HTML/JSON scraping) + `feeds.json` static subscriptions (schema v1, Hydra `downloads`, F-Droid `index-v2.json`, root arrays, and `.json.gz`).
+- **Ready-to-Use Open-Source Rules**: Bundled `github-repos.yaml`, `github-releases.yaml` (two-stage release assets), and `fdroid-apps.yaml`; update rules anytime with `pkgdex sync`.
+- **Download & Verify Loop**: `pkgdex get` supports multi-mirror failover, HTTP `Range` resume, and automatic SHA-256 verification before promoting files.
+- **Resilience & Security**:
+  - Connect-time SSRF guard (`net.Dialer.ControlContext`) + proxy DNS/numeric-IP guard (compatible with local proxies and Fake-IP TUN `198.18.0.0/15`).
+  - Per-rule `${ENV}` isolation (`PKGDEX_<RULE_ID>_*` + `-allow-env ruleID:VAR`) and credential stripping on cross-host / HTTPS->HTTP redirects.
+  - Persistent per-source circuit breaker (3 consecutive failures -> 5m cooldown; bypass via `-no-breaker`).
+  - Auto HTML charset decoding (`GBK`/`GB18030`/`Shift-JIS`), `Retry-After` backoff, and batched `-check` link probing.
+- **AI Agent Native (`pkgdex mcp`)**: Zero-dependency stdio JSON-RPC 2.0 MCP server exposing `search_packages`, `validate_rules`, and `debug_rule`.
+- **Standalone Android APK**: `mobile/` gomobile bridge + pure Android Framework UI (DayNight theme, SAF `.yaml`/`.json`/`.json.gz` import, `DownloadManager` integration, one-click GitHub Actions APK build).
 
 ## Quick Start
 
 ```bash
 go test -v ./...
-go build -trimpath -ldflags="-s -w -X pkgdex/internal/engine.Version=1.0.8" -o pkgdex ./cmd/pkgdex
+go build -trimpath -ldflags="-s -w -X pkgdex/internal/engine.Version=1.1.3" -o pkgdex ./cmd/pkgdex
 
-./pkgdex version
-./pkgdex validate -rules ./rules
-./pkgdex debug -rule ./rules/github-repos.yaml -rows 2 "ripgrep"
+# Search & probe
 ./pkgdex search -rules ./rules "ripgrep"
-./pkgdex search -rules ./rules -check -limit 10 -- "-flag-like-query"
+./pkgdex search -rules ./rules -os android "via"
+
+# Multi-mirror download with SHA-256 verification
+./pkgdex get -o app.zip -sha256 <64-hex> https://mirror1/app.zip https://mirror2/app.zip
+
+# Sync a rule or JSON rule manifest
+./pkgdex sync -url https://example.org/rules-manifest.json -rules ./rules
+
+# Start stdio MCP server for AI agents
+./pkgdex mcp -rules ./rules
 ```
+
+## Standalone Android APK
+
+Push to GitHub and trigger `.github/workflows/android.yml` to download `pkgdex-android-arm64-apk`, or run `build-apk.bat` locally with Go + Android SDK/NDK + Gradle installed.

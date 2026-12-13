@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,9 +20,10 @@ import (
 )
 
 const (
-	maxFeedBytes        = 64 << 20
-	defaultFeedCacheTTL = 6 * time.Hour
-	feedSyncTimeout     = 45 * time.Second
+	maxFeedBytes             = 64 << 20
+	maxFeedDecompressedBytes = 128 << 20
+	defaultFeedCacheTTL      = 6 * time.Hour
+	feedSyncTimeout          = 45 * time.Second
 )
 
 type feedCacheMeta struct {
@@ -61,6 +64,140 @@ func LoadFeedsFile(path string, mustExist bool) ([]FeedSource, error) {
 	return feeds, nil
 }
 
+// ValidateCatalog performs an O(1)-memory streaming check of a standalone static catalog
+// (.json or .json.gz; schema=1 items, Hydra downloads, F-Droid index-v2 packages, or root array)
+// and returns its display name if present.
+func ValidateCatalog(catalogPath string) (string, error) {
+	f, err := os.Open(catalogPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	br, cleanup, err := openDecodedJSONReader(f)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+
+	dec := json.NewDecoder(br)
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("invalid json catalog: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
+		return "", errors.New("catalog root must be a json object or array")
+	}
+	if delim == '[' {
+		if err := skipJSONContainer(dec); err != nil {
+			return "", err
+		}
+		if extra, err := dec.Token(); !errors.Is(err, io.EOF) {
+			if err != nil {
+				return "", fmt.Errorf("catalog payload has trailing corrupt data: %w", err)
+			}
+			return "", fmt.Errorf("catalog payload contains unexpected trailing JSON token %v", extra)
+		}
+		return "", nil
+	}
+
+	var feedName string
+	foundEntries := false
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		key, ok := kt.(string)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "name":
+			if err := dec.Decode(&feedName); err != nil {
+				return "", err
+			}
+		case "repo":
+			var repo fdroidRepo
+			if err := dec.Decode(&repo); err != nil {
+				return "", err
+			}
+			if feedName == "" {
+				feedName = pickLocalizedText(repo.Name)
+			}
+		case "items", "downloads":
+			arrTok, err := dec.Token()
+			if err != nil {
+				return "", err
+			}
+			if d, ok := arrTok.(json.Delim); !ok || d != '[' {
+				return "", fmt.Errorf("catalog field %q must be an array", key)
+			}
+			if err := skipJSONContainer(dec); err != nil {
+				return "", err
+			}
+			foundEntries = true
+		case "packages":
+			objTok, err := dec.Token()
+			if err != nil {
+				return "", err
+			}
+			if d, ok := objTok.(json.Delim); !ok || d != '{' {
+				return "", errors.New("fdroid catalog field packages must be an object")
+			}
+			if err := skipJSONContainer(dec); err != nil {
+				return "", err
+			}
+			foundEntries = true
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := verifyJSONStreamEnd(dec, '}'); err != nil {
+		return "", err
+	}
+	if !foundEntries {
+		return "", errors.New("catalog object must contain items, downloads, or packages")
+	}
+	return strings.TrimSpace(feedName), nil
+}
+
+func skipJSONContainer(dec *json.Decoder) error {
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("catalog payload is truncated JSON (unclosed container)")
+			}
+			return fmt.Errorf("catalog payload is corrupt or truncated JSON: %w", err)
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); ok && (d == '{' || d == '[') {
+		return skipJSONContainer(dec)
+	}
+	return nil
+}
+
 func (e *Engine) getFeedLock(key string) *sync.Mutex {
 	actual, _ := e.feedLocks.LoadOrStore(key, &sync.Mutex{})
 	return actual.(*sync.Mutex)
@@ -72,10 +209,7 @@ func (e *Engine) SearchFeed(ctx context.Context, src FeedSource, cacheDir string
 }
 
 func (e *Engine) SearchFeedWithWarnings(ctx context.Context, src FeedSource, cacheDir string, q SearchQuery, scanCap int) ([]Item, []string, error) {
-	sourceID := src.ID
-	if sourceID == "" {
-		sourceID = src.Name
-	}
+	sourceID := firstNonEmpty(src.ID, src.Name)
 
 	if !isHTTPURL(src.URL) {
 		f, err := os.Open(src.URL)
@@ -191,7 +325,7 @@ func (e *Engine) syncRemoteFeed(ctx context.Context, feedURL, dataPath, metaPath
 		return fmt.Errorf("feed http status %d", resp.StatusCode)
 	}
 
-	if err := writeFileAtomicFromReader(dataPath, resp.Body, maxFeedBytes); err != nil {
+	if err := writeFeedAtomic(dataPath, resp.Body, maxFeedBytes); err != nil {
 		return err
 	}
 
@@ -219,8 +353,8 @@ func readFeedMeta(path string) feedCacheMeta {
 	return m
 }
 
-func writeFileAtomicFromReader(target string, r io.Reader, limit int64) error {
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".pkgdex-tmp-*")
+func atomicWriteFile(target, prefix string, writeFn func(tmp *os.File) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), prefix)
 	if err != nil {
 		return err
 	}
@@ -232,16 +366,7 @@ func writeFileAtomicFromReader(target string, r io.Reader, limit int64) error {
 		}
 	}()
 
-	n, err := io.Copy(tmp, io.LimitReader(r, limit+1))
-	if err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if n > limit {
-		_ = tmp.Close()
-		return fmt.Errorf("feed exceeds %d bytes limit", limit)
-	}
-	if err := validateJSONStream(tmp, n); err != nil {
+	if err := writeFn(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -259,6 +384,44 @@ func writeFileAtomicFromReader(target string, r io.Reader, limit int64) error {
 	return nil
 }
 
+func writeFileAtomic(target string, data []byte) error {
+	return atomicWriteFile(target, ".pkgdex-meta-*", func(tmp *os.File) error {
+		_, err := tmp.Write(data)
+		return err
+	})
+}
+
+func writeFeedAtomic(target string, r io.Reader, limit int64) error {
+	return atomicWriteFile(target, ".pkgdex-tmp-*", func(tmp *os.File) error {
+		br := bufio.NewReader(r)
+		var src io.Reader = br
+		copyLimit := limit
+		var gz *gzip.Reader
+		if magic, err := br.Peek(2); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+			gz, err = gzip.NewReader(io.LimitReader(br, limit))
+			if err != nil {
+				return fmt.Errorf("invalid gzip feed: %w", err)
+			}
+			src = gz
+			copyLimit = maxFeedDecompressedBytes
+		}
+
+		n, err := io.Copy(tmp, io.LimitReader(src, copyLimit+1))
+		if gz != nil {
+			if closeErr := gz.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if n > copyLimit {
+			return fmt.Errorf("feed exceeds %d bytes limit", copyLimit)
+		}
+		return validateJSONStream(tmp, n)
+	})
+}
+
 // validateJSONStream validates a single complete JSON object or array in O(1) memory before replacing a cached feed.
 func validateJSONStream(f *os.File, size int64) error {
 	if size < 2 {
@@ -267,7 +430,6 @@ func validateJSONStream(f *os.File, size int64) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	// Skip optional UTF-8 BOM
 	var bom [3]byte
 	n, _ := f.Read(bom[:])
 	if !(n == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
@@ -305,38 +467,11 @@ func validateJSONStream(f *os.File, size int64) error {
 		}
 	}
 
-	// Reject concatenated JSON documents or trailing garbage after the root value.
 	if extra, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if err != nil {
 			return fmt.Errorf("feed payload has trailing corrupt data: %w", err)
 		}
 		return fmt.Errorf("feed payload contains unexpected trailing JSON token %v", extra)
 	}
-	return nil
-}
-
-func writeFileAtomic(target string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".pkgdex-meta-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }

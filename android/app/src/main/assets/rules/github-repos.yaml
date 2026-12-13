@@ -1,0 +1,47 @@
+schema: 1
+id: github-repos
+name: GitHub Repositories
+links:
+  - https://api.github.com
+
+rate_limit:
+  delay: 500ms
+  timeout: 10s
+  max_retries: 2
+
+headers:
+  Accept: "application/vnd.github+json"
+  Authorization: "Bearer ${PKGDEX_GITHUB_REPOS_TOKEN}"
+
+search:
+  method: GET
+  path: /search/repositories
+  params:
+    q: "{{.Query}}"
+    sort: "stars"
+    per_page: "15"
+  response_type: json
+
+rows:
+  path: "items"
+  limit: 15
+
+fields:
+  title:
+    path: "full_name"
+  description:
+    path: "description"
+    optional: true
+    filters:
+      - name: html_unescape
+      - name: trim
+  date:
+    path: "pushed_at"
+  page_url:
+    path: "html_url"
+  tags:
+    path: "topics"
+    optional: true
+  score:
+    path: "stargazers_count"
+    optional: true

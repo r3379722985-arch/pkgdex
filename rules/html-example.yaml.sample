@@ -46,26 +46,27 @@ fields:
     filters:
       - name: trim
       - name: lower
-  size:
-    selector: "td.size"
-    optional: true
-    filters:
-      - name: trim
-  date:
-    selector: "td.updated time"
-    attribute: datetime
-    optional: true
-    filters:
-      - name: date
   page_url:
     selector: "td.name a"
     attribute: href
     filters:
       - name: abs_url
-  download_url:
-    selector: "td.dl a.direct, td.dl a.mirror"
-    attribute: href
-    multiple: true
-    optional: true
-    filters:
-      - name: abs_url
+
+# Optional second-stage detail page fetch for direct download links & SHA-256
+detail:
+  response_type: html
+  max_items: 5
+  fields:
+    download_url:
+      selector: "a.direct-download"
+      attribute: href
+      multiple: true
+      optional: true
+      filters:
+        - name: abs_url
+    sha256:
+      selector: "code.sha256"
+      optional: true
+      filters:
+        - name: trim
+        - name: lower

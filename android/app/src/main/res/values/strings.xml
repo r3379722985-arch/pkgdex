@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">pkgdex</string>
+    <string name="search_hint">输入软件名搜索...</string>
+    <string name="btn_search">搜索</string>
+    <string name="btn_import">导入</string>
+    <string name="btn_rules">源</string>
+    <string name="chk_alive">验活</string>
+</resources>

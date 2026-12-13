@@ -31,6 +31,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "search":
 		return runSearch(args[1:], stdout, stderr)
+	case "get":
+		return runGet(args[1:], stdout, stderr)
+	case "sync":
+		return runSync(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], os.Stdin, stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
 	case "debug":
@@ -53,8 +59,11 @@ func printUsage(w io.Writer) {
 
 Usage:
   pkgdex search [flags] [--] <query>   Search across YAML rules and JSON feeds
+  pkgdex get [flags] <url...>          Download with mirror failover, resume & SHA-256 verify
+  pkgdex sync [flags]                  Download & validate YAML rules or a rule manifest
+  pkgdex mcp [flags]                   Run stdio MCP (JSON-RPC 2.0) server for AI agents
   pkgdex debug [flags] [--] <query>    Trace rule extraction & filters step-by-step
-  pkgdex validate [flags]              Validate all YAML rules in rules directory
+  pkgdex validate [flags]              Validate YAML rules and/or JSON feeds
   pkgdex version                       Print pkgdex version`)
 }
 
@@ -126,7 +135,8 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	rulesDir := fs.String("rules", "./rules", "directory containing YAML rules")
-	pos, _, err := parseFlexibleFlags(fs, args)
+	feedsPath := fs.String("feeds", "", "optional path to JSON feeds list to validate")
+	pos, setFlags, err := parseFlexibleFlags(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -136,6 +146,16 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	if len(pos) > 0 {
 		fmt.Fprintf(stderr, "validation failed: unexpected arguments: %s\n", strings.Join(pos, " "))
 		return 2
+	}
+
+	if setFlags["feeds"] && !setFlags["rules"] {
+		feeds, err := engine.LoadFeedsFile(*feedsPath, true)
+		if err != nil {
+			fmt.Fprintf(stderr, "validation failed: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "OK: validated %d feed(s) in %s\n", len(feeds), *feedsPath)
+		return 0
 	}
 
 	rules, err := engine.LoadRulesDir(*rulesDir, true)
@@ -150,6 +170,14 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "OK: validated %d rule(s) in %s\n", len(rules), *rulesDir)
 	for _, r := range rules {
 		fmt.Fprintf(stdout, "  - %-24s (%s, %s, %d mirror(s))\n", r.Raw.ID, r.Raw.Search.ResponseType, r.Method, len(r.Raw.Links))
+	}
+	if setFlags["feeds"] {
+		feeds, err := engine.LoadFeedsFile(*feedsPath, true)
+		if err != nil {
+			fmt.Fprintf(stderr, "validation failed: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "OK: validated %d feed(s) in %s\n", len(feeds), *feedsPath)
 	}
 	return 0
 }
@@ -251,6 +279,7 @@ func runSearch(args []string, stdout, stderr io.Writer) int {
 	checkLinks := fs.Bool("check", false, "probe links via HEAD/Range and drop dead URLs")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	failOnEmpty := fs.Bool("fail-on-empty", false, "exit non-zero when 0 items are returned")
+	noBreaker := fs.Bool("no-breaker", false, "bypass per-source failure cooldown circuit breaker")
 	allowPrivate := fs.Bool("allow-private", false, "allow private/loopback target IPs")
 	allowEnvRaw := fs.String("allow-env", "", "comma-separated scoped env vars allowed in rule headers (ruleID:VAR)")
 
@@ -295,32 +324,24 @@ func runSearch(args []string, stdout, stderr io.Writer) int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	searchCtx, cancelSearch := context.WithTimeout(sigCtx, *timeout)
-	defer cancelSearch()
-
 	eng := engine.NewEngineWithOptions(engine.Options{
 		AllowPrivateIP: *allowPrivate,
+		DisableBreaker: *noBreaker,
 		AllowedEnv:     allowedEnv,
 	})
 	defer eng.Close()
 
-	report := eng.SearchAll(searchCtx, rules, feeds, *cacheDir, engine.SearchQuery{
-		Query:    query,
-		Platform: *platform,
-	}, *concurrency, 0)
-
-	if *checkLinks && len(report.Items) > 0 {
-		probeCtx, cancelProbe := context.WithTimeout(sigCtx, *checkTimeout)
-		alive, dropped := eng.FilterAliveLimit(probeCtx, report.Items, *concurrency, *limit)
-		cancelProbe()
-		report.Items = alive
-		report.DroppedDead = dropped
-	} else if *limit > 0 && len(report.Items) > *limit {
-		report.Items = report.Items[:*limit]
-	}
-	if report.Items == nil {
-		report.Items = []engine.Item{}
-	}
+	report := eng.RunSearch(sigCtx, engine.SearchRequest{
+		Rules:         rules,
+		Feeds:         feeds,
+		CacheDir:      *cacheDir,
+		Query:         engine.SearchQuery{Query: query, Platform: *platform},
+		Concurrency:   *concurrency,
+		Limit:         *limit,
+		CheckLinks:    *checkLinks,
+		SearchTimeout: *timeout,
+		CheckTimeout:  *checkTimeout,
+	})
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
@@ -431,4 +452,84 @@ func formatBytes(n int64, raw string) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func runGet(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("get", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("o", "", "output file path (default: inferred from URL)")
+	sha := fs.String("sha256", "", "expected 64-char hex SHA-256 checksum")
+	timeout := fs.Duration("timeout", 5*time.Minute, "download timeout")
+	allowPrivate := fs.Bool("allow-private", false, "allow private/loopback target IPs")
+
+	pos, _, err := parseFlexibleFlags(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *timeout <= 0 || len(pos) == 0 {
+		fmt.Fprintln(stderr, "usage: pkgdex get [-o file] [-sha256 hex] [-timeout 5m] <url...>")
+		return 2
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
+	defer cancel()
+
+	eng := engine.NewEngineWithOptions(engine.Options{AllowPrivateIP: *allowPrivate})
+	defer eng.Close()
+
+	res, err := eng.Download(ctx, pos, *outPath, *sha, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "download failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Saved: %s (%s)\nSHA256: %s\nSource: %s\n",
+		res.OutputPath, formatBytes(res.Bytes, "0 B"), res.SHA256, res.URL)
+	return 0
+}
+
+func runSync(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	srcURL := fs.String("url", "", "URL of a YAML rule or JSON rule manifest")
+	rulesDir := fs.String("rules", "./rules", "destination directory for validated rules")
+	timeout := fs.Duration("timeout", 30*time.Second, "sync timeout")
+	allowPrivate := fs.Bool("allow-private", false, "allow private/loopback target IPs")
+
+	if _, _, err := parseFlexibleFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(*srcURL) == "" || *timeout <= 0 {
+		fmt.Fprintln(stderr, "usage: pkgdex sync -url <rule_or_manifest_url> [-rules ./rules]")
+		return 2
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
+	defer cancel()
+
+	eng := engine.NewEngineWithOptions(engine.Options{AllowPrivateIP: *allowPrivate})
+	defer eng.Close()
+
+	res, err := eng.SyncRules(ctx, *srcURL, *rulesDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "sync failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Synced %d rule(s) into %s:\n", len(res.Saved), *rulesDir)
+	for _, s := range res.Saved {
+		fmt.Fprintf(stdout, "  + %s\n", s)
+	}
+	for _, sk := range res.Skipped {
+		fmt.Fprintf(stderr, "  ! skipped %s\n", sk)
+	}
+	return 0
 }

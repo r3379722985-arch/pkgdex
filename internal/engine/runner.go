@@ -40,16 +40,18 @@ type sensitiveHeadersCtxKey struct{}
 
 type Options struct {
 	AllowPrivateIP bool                                  // Allow loopback/private IPs (for local testing or trusted LAN mirrors)
+	DisableBreaker bool                                  // Disable per-source failure cooldown circuit breaker
 	AllowedEnv     []string                              // Extra env vars strictly scoped as "ruleID:VAR"
 	Proxy          func(*http.Request) (*url.URL, error) // Optional proxy selector; defaults to http.ProxyFromEnvironment
 }
 
 type Engine struct {
-	Client       *http.Client
-	limiter      *rateLimiter
-	feedLocks    sync.Map // map[string]*sync.Mutex
-	scopedEnv    map[string]map[string]struct{}
-	initWarnings []string
+	Client         *http.Client
+	limiter        *rateLimiter
+	feedLocks      sync.Map // map[string]*sync.Mutex
+	scopedEnv      map[string]map[string]struct{}
+	initWarnings   []string
+	disableBreaker bool
 }
 
 type fetchResult struct {
@@ -88,40 +90,47 @@ func NewEngine() *Engine {
 	return NewEngineWithOptions(Options{})
 }
 
-func NewEngineWithOptions(opts Options) *Engine {
-	directDialer := &net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
+func newBaseTransport(dialer *net.Dialer, proxyFn func(*http.Request) (*url.URL, error)) *http.Transport {
+	return &http.Transport{
+		Proxy:               proxyFn,
+		DialContext:         dialer.DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 8 * time.Second,
 	}
+}
+
+func effectiveHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "" {
+		return ""
+	}
+	p := u.Port()
+	if p == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			p = "443"
+		case "http":
+			p = "80"
+		}
+	}
+	return net.JoinHostPort(h, p)
+}
+
+func NewEngineWithOptions(opts Options) *Engine {
+	directDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	if !opts.AllowPrivateIP {
 		directDialer.ControlContext = ssrfControlContext
 	}
-
-	directTransport := &http.Transport{
-		DialContext:         directDialer.DialContext,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
-	}
-
-	proxyDialer := &net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
+	proxyDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	proxyFn := opts.Proxy
 	if proxyFn == nil {
 		proxyFn = http.ProxyFromEnvironment
-	}
-	proxyTransport := &http.Transport{
-		Proxy:               proxyFn,
-		DialContext:         proxyDialer.DialContext,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
 	}
 
 	scoped := make(map[string]map[string]struct{})
@@ -132,8 +141,7 @@ func NewEngineWithOptions(opts Options) *Engine {
 			continue
 		}
 		ruleID, varName, ok := strings.Cut(e, ":")
-		r := strings.TrimSpace(ruleID)
-		v := strings.TrimSpace(varName)
+		r, v := strings.TrimSpace(ruleID), strings.TrimSpace(varName)
 		if !ok || r == "" || v == "" {
 			initWarns = append(initWarns, fmt.Sprintf("ignored invalid AllowedEnv entry %q (expected ruleID:VAR)", e))
 			continue
@@ -145,8 +153,8 @@ func NewEngineWithOptions(opts Options) *Engine {
 	}
 
 	var rt http.RoundTripper = &proxyAwareSafeTransport{
-		direct:         directTransport,
-		proxied:        proxyTransport,
+		direct:         newBaseTransport(directDialer, nil),
+		proxied:        newBaseTransport(proxyDialer, proxyFn),
 		proxyFunc:      proxyFn,
 		allowPrivateIP: opts.AllowPrivateIP,
 	}
@@ -162,12 +170,13 @@ func NewEngineWithOptions(opts Options) *Engine {
 				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 					return fmt.Errorf("blocked redirect to scheme %q", req.URL.Scheme)
 				}
-				// Strip rule env-expanded headers on cross-host/cross-port redirects or HTTPS->HTTP downgrades.
 				if len(via) > 0 {
-					crossOrigin := !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) ||
-						effectivePort(req.URL) != effectivePort(via[0].URL)
+					crossOrigin := effectiveHostPort(req.URL) != effectiveHostPort(via[0].URL)
 					downgrade := strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")
 					if crossOrigin || downgrade {
+						req.Header.Del("Authorization")
+						req.Header.Del("Proxy-Authorization")
+						req.Header.Del("Cookie")
 						if hdrs, ok := req.Context().Value(sensitiveHeadersCtxKey{}).([]string); ok {
 							for _, h := range hdrs {
 								req.Header.Del(h)
@@ -178,23 +187,11 @@ func NewEngineWithOptions(opts Options) *Engine {
 				return nil
 			},
 		},
-		limiter:      newRateLimiter(),
-		scopedEnv:    scoped,
-		initWarnings: initWarns,
+		limiter:        newRateLimiter(),
+		scopedEnv:      scoped,
+		initWarnings:   initWarns,
+		disableBreaker: opts.DisableBreaker,
 	}
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	if strings.EqualFold(u.Scheme, "http") {
-		return "80"
-	}
-	return ""
 }
 
 func (e *Engine) Close() {
@@ -302,11 +299,237 @@ func (e *Engine) ExecuteWithWarnings(ctx context.Context, rule *CompiledRule, q 
 		return nil, nil, err
 	}
 	items, parseWarns, err := ParseResponseWithWarnings(bytes.NewReader(res.Body), res.FinalURL, rule)
-	warns := res.Warnings
-	if len(parseWarns) > 0 {
-		warns = append(append([]string(nil), warns...), parseWarns...)
+	warnings := append([]string(nil), res.Warnings...)
+	warnings = append(warnings, parseWarns...)
+	if err != nil {
+		return nil, warnings, err
 	}
-	return items, warns, err
+	if rule.Detail != nil && len(items) > 0 {
+		detailWarns := e.enrichDetailItems(ctx, rule, items)
+		warnings = append(warnings, detailWarns...)
+	}
+	return items, warnings, nil
+}
+
+const detailFetchConcurrency = 3
+
+func (e *Engine) enrichDetailItems(ctx context.Context, rule *CompiledRule, items []Item) []string {
+	timeout := rule.Raw.RateLimit.Timeout
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+
+	type job struct {
+		idx    int
+		target string
+	}
+	var jobs []job
+	for i := range items {
+		if len(jobs) >= rule.Detail.MaxItems {
+			break
+		}
+		target := firstNonEmpty(items[i].DetailURL, items[i].PageURL)
+		if !isHTTPURL(target) {
+			continue
+		}
+		if rule.Detail.URLSuffix != "" {
+			target = appendURLSuffix(target, rule.Detail.URLSuffix)
+		}
+		jobs = append(jobs, job{idx: i, target: target})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	warnSlots := make([]string, len(jobs))
+	sem := make(chan struct{}, detailFetchConcurrency)
+	var wg sync.WaitGroup
+
+	for ji, jb := range jobs {
+		jobIdx, itemIdx, target := ji, jb.idx, jb.target
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if err := e.limiter.Wait(ctx, rule.Raw.ID, rule.Raw.RateLimit.Delay); err != nil {
+				return
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
+			dres, err := e.fetchDetailOnce(reqCtx, rule, target)
+			cancel()
+			if err != nil {
+				warnSlots[jobIdx] = fmt.Sprintf("detail fetch %s failed: %v", target, err)
+				return
+			}
+			body := dres.Body
+			if rule.Detail.ResponseType == "html" {
+				decoded, decErr := decodeHTMLToUTF8(body, dres.ContentType)
+				if decErr != nil {
+					warnSlots[jobIdx] = fmt.Sprintf("detail decode %s failed: %v", target, decErr)
+					return
+				}
+				body = decoded
+			}
+			fields, err := ParseDetailResponse(bytes.NewReader(body), dres.FinalURL, rule.Detail)
+			if err != nil {
+				warnSlots[jobIdx] = fmt.Sprintf("detail parse %s failed: %v", target, err)
+				return
+			}
+			enrichItem(&items[itemIdx], fields, time.Now().UTC())
+		}()
+	}
+	wg.Wait()
+
+	var warnings []string
+	for _, w := range warnSlots {
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	}
+	return warnings
+}
+
+func appendURLSuffix(rawURL, suffix string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	sufURL, err := url.Parse(suffix)
+	if err != nil {
+		return rawURL
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(sufURL.Path, "/")
+	if sufURL.RawQuery != "" {
+		q := u.Query()
+		for k, vals := range sufURL.Query() {
+			for _, v := range vals {
+				q.Set(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+// isTrustedRuleTarget returns true only if target shares host+port with one of rule.Raw.Links
+// without downgrading https to http. Prevents leaking rule env tokens to third-party or cross-port URLs.
+func isTrustedRuleTarget(target *url.URL, links []string) bool {
+	tHP := effectiveHostPort(target)
+	if tHP == "" {
+		return false
+	}
+	for _, l := range links {
+		lu, err := url.Parse(l)
+		if err != nil || effectiveHostPort(lu) != tHP {
+			continue
+		}
+		if strings.EqualFold(lu.Scheme, "https") && !strings.EqualFold(target.Scheme, "https") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (e *Engine) prepareRuleRequest(
+	ctx context.Context,
+	rule *CompiledRule,
+	method string,
+	target *url.URL,
+	body io.Reader,
+	contentType string,
+	includeWarnings bool,
+) (*http.Request, []string, error) {
+	var warnings []string
+	var sensitiveHeaders []string
+	headersToSet := make(map[string]string, len(rule.Raw.Headers))
+
+	if isTrustedRuleTarget(target, rule.Raw.Links) {
+		for k, v := range rule.Raw.Headers {
+			if strings.EqualFold(k, "Accept-Encoding") || strings.EqualFold(k, "Host") {
+				continue
+			}
+			expanded, ok, usedEnv, warn := e.expandEnvHeader(rule.Raw.ID, k, v)
+			if includeWarnings && warn != "" {
+				warnings = append(warnings, warn)
+			}
+			if ok {
+				headersToSet[k] = expanded
+				if usedEnv {
+					sensitiveHeaders = append(sensitiveHeaders, k)
+				}
+			}
+		}
+	}
+
+	reqCtx := ctx
+	if len(sensitiveHeaders) > 0 {
+		reqCtx = context.WithValue(ctx, sensitiveHeadersCtxKey{}, sensitiveHeaders)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), body)
+	if err != nil {
+		return nil, warnings, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("User-Agent", UserAgent())
+	for k, v := range headersToSet {
+		req.Header.Set(k, v)
+	}
+	return req, warnings, nil
+}
+
+func (e *Engine) doFetchBody(req *http.Request, fallbackBase *url.URL, limit int64) (*fetchResult, error) {
+	resp, err := e.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, &httpStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d bytes limit", limit)
+	}
+
+	finalBase := resp.Request.URL
+	if finalBase == nil {
+		finalBase = fallbackBase
+	}
+	return &fetchResult{
+		Body:        data,
+		FinalURL:    finalBase,
+		ContentType: resp.Header.Get("Content-Type"),
+		StatusCode:  resp.StatusCode,
+	}, nil
+}
+
+func (e *Engine) fetchDetailOnce(ctx context.Context, rule *CompiledRule, rawURL string) (*fetchResult, error) {
+	target, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	req, _, err := e.prepareRuleRequest(ctx, rule, http.MethodGet, target, nil, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return e.doFetchBody(req, target, maxRuleBodyBytes)
 }
 
 func (e *Engine) fetchWithFallback(ctx context.Context, rule *CompiledRule, q SearchQuery) (*fetchResult, error) {
@@ -373,6 +596,19 @@ func (e *Engine) fetchWithFallback(ctx context.Context, rule *CompiledRule, q Se
 	return nil, lastErr
 }
 
+func resolveSearchParams(templates map[string]string, q SearchQuery) map[string]string {
+	replacer := strings.NewReplacer("{{.Query}}", q.Query, "{{.Platform}}", q.Platform)
+	out := make(map[string]string, len(templates))
+	for k, tpl := range templates {
+		val := replacer.Replace(tpl)
+		if val == "" && strings.Contains(tpl, "{{.") {
+			continue
+		}
+		out[k] = val
+	}
+	return out
+}
+
 func (e *Engine) fetchOnce(ctx context.Context, rule *CompiledRule, base string, q SearchQuery) (*fetchResult, error) {
 	pathReplacer := strings.NewReplacer(
 		"{{.Query}}", url.PathEscape(q.Query),
@@ -387,38 +623,21 @@ func (e *Engine) fetchOnce(ctx context.Context, rule *CompiledRule, base string,
 		return nil, err
 	}
 	u := baseURL.ResolveReference(relURL)
-
-	valReplacer := strings.NewReplacer(
-		"{{.Query}}", q.Query,
-		"{{.Platform}}", q.Platform,
-	)
+	resolved := resolveSearchParams(rule.Raw.Search.Params, q)
 
 	var body io.Reader
 	var contentType string
-
 	switch rule.Method {
 	case http.MethodGet:
 		query := u.Query()
-		for k, tpl := range rule.Raw.Search.Params {
-			val := valReplacer.Replace(tpl)
-			if val == "" && strings.Contains(tpl, "{{.") {
-				continue
-			}
-			query.Set(k, val)
+		for k, v := range resolved {
+			query.Set(k, v)
 		}
 		u.RawQuery = query.Encode()
 
 	case http.MethodPost:
 		if rule.BodyType == "json" {
-			payload := make(map[string]string, len(rule.Raw.Search.Params))
-			for k, tpl := range rule.Raw.Search.Params {
-				val := valReplacer.Replace(tpl)
-				if val == "" && strings.Contains(tpl, "{{.") {
-					continue
-				}
-				payload[k] = val
-			}
-			b, err := json.Marshal(payload)
+			b, err := json.Marshal(resolved)
 			if err != nil {
 				return nil, err
 			}
@@ -426,86 +645,24 @@ func (e *Engine) fetchOnce(ctx context.Context, rule *CompiledRule, base string,
 			contentType = "application/json"
 		} else {
 			form := url.Values{}
-			for k, tpl := range rule.Raw.Search.Params {
-				val := valReplacer.Replace(tpl)
-				if val == "" && strings.Contains(tpl, "{{.") {
-					continue
-				}
-				form.Set(k, val)
+			for k, v := range resolved {
+				form.Set(k, v)
 			}
 			body = strings.NewReader(form.Encode())
 			contentType = "application/x-www-form-urlencoded"
 		}
 	}
 
-	var warnings []string
-	var sensitiveHeaders []string
-	headersToSet := make(map[string]string, len(rule.Raw.Headers))
-	for k, v := range rule.Raw.Headers {
-		if strings.EqualFold(k, "Accept-Encoding") || strings.EqualFold(k, "Host") {
-			continue
-		}
-		expanded, ok, usedEnv, warn := e.expandEnvHeader(rule.Raw.ID, k, v)
-		if warn != "" {
-			warnings = append(warnings, warn)
-		}
-		if ok {
-			headersToSet[k] = expanded
-			if usedEnv {
-				sensitiveHeaders = append(sensitiveHeaders, k)
-			}
-		}
-	}
-
-	reqCtx := ctx
-	if len(sensitiveHeaders) > 0 {
-		reqCtx = context.WithValue(ctx, sensitiveHeadersCtxKey{}, sensitiveHeaders)
-	}
-	req, err := http.NewRequestWithContext(reqCtx, rule.Method, u.String(), body)
+	req, warnings, err := e.prepareRuleRequest(ctx, rule, rule.Method, u, body, contentType, true)
 	if err != nil {
 		return nil, err
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	req.Header.Set("User-Agent", UserAgent())
-	for k, v := range headersToSet {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := e.Client.Do(req)
+	res, err := e.doFetchBody(req, baseURL, maxRuleBodyBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, &httpStatusError{
-			StatusCode: resp.StatusCode,
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-		}
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRuleBodyBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxRuleBodyBytes {
-		return nil, fmt.Errorf("response body exceeds %d bytes limit", maxRuleBodyBytes)
-	}
-
-	finalBase := resp.Request.URL
-	if finalBase == nil {
-		finalBase = baseURL
-	}
-	return &fetchResult{
-		Body:        data,
-		FinalURL:    finalBase,
-		ContentType: resp.Header.Get("Content-Type"),
-		StatusCode:  resp.StatusCode,
-		Warnings:    warnings,
-	}, nil
+	res.Warnings = warnings
+	return res, nil
 }
 
 func decodeHTMLToUTF8(raw []byte, contentType string) ([]byte, error) {

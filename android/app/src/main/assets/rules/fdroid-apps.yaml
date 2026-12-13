@@ -1,0 +1,34 @@
+schema: 1
+id: fdroid-apps
+name: F-Droid Open Source Apps
+links:
+  - https://search.f-droid.org
+
+rate_limit:
+  delay: 500ms
+  timeout: 10s
+  max_retries: 2
+
+search:
+  method: GET
+  path: /api/search_apps
+  params:
+    q: "{{.Query}}"
+  response_type: json
+
+rows:
+  path: "apps"
+  limit: 20
+
+fields:
+  title:
+    path: "name"
+  description:
+    path: "summary"
+    optional: true
+    filters:
+      - name: trim
+  platform:
+    default: "android"
+  page_url:
+    path: "url"

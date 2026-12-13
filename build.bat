@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set VERSION=1.0.8
+set VERSION=1.1.3
 
 if not exist go.sum (
   echo [0/3] go.sum missing, running go mod tidy...

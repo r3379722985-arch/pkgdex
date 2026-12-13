@@ -3,6 +3,7 @@ package engine
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,12 @@ import (
 	"github.com/andybalholm/cascadia"
 	"golang.org/x/net/html"
 )
+
+var knownItemFields = map[string]struct{}{
+	"title": {}, "description": {}, "version": {}, "platform": {}, "arch": {},
+	"size": {}, "date": {}, "page_url": {}, "detail_url": {}, "download_url": {}, "uris": {},
+	"sha256": {}, "tags": {}, "score": {},
+}
 
 func ParseResponse(r io.Reader, baseURL *url.URL, rule *CompiledRule) ([]Item, error) {
 	items, _, err := ParseResponseWithWarnings(r, baseURL, rule)
@@ -35,6 +42,31 @@ func ParseResponseWithWarnings(r io.Reader, baseURL *url.URL, rule *CompiledRule
 	}
 }
 
+// ParseDetailResponse parses a single second-stage detail page/object into raw field values.
+func ParseDetailResponse(r io.Reader, baseURL *url.URL, detail *CompiledDetail) (map[string][]string, error) {
+	fctx := FilterContext{BaseURL: baseURL, Now: time.Now().UTC()}
+	switch detail.ResponseType {
+	case "html":
+		doc, err := html.Parse(r)
+		if err != nil {
+			return nil, fmt.Errorf("parse detail html: %w", err)
+		}
+		fields, _, err := extractHTMLFields(doc, detail.FieldOrder, detail.Fields, fctx, false)
+		return fields, err
+	case "json":
+		dec := json.NewDecoder(skipUTF8BOM(r))
+		dec.UseNumber()
+		var root any
+		if err := dec.Decode(&root); err != nil {
+			return nil, fmt.Errorf("decode detail json: %w", err)
+		}
+		fields, _, err := extractJSONFields(root, detail.FieldOrder, detail.Fields, fctx, false, nil)
+		return fields, err
+	default:
+		return nil, fmt.Errorf("unsupported detail response_type: %q", detail.ResponseType)
+	}
+}
+
 // ---------------- HTML Parser ----------------
 
 func parseHTML(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, error) {
@@ -50,50 +82,11 @@ func parseHTML(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, err
 
 	items := make([]Item, 0, len(rows))
 	for _, row := range rows {
-		rawFields := make(map[string][]string, len(rule.Fields))
-		skipRow := false
-
-		for _, name := range rule.FieldOrder {
-			cf := rule.Fields[name]
-			var nodes []*html.Node
-			if cf.Selector == nil {
-				nodes = []*html.Node{row}
-			} else if cf.Spec.Multiple {
-				nodes = cascadia.QueryAll(row, cf.Selector)
-			} else if n := cascadia.Query(row, cf.Selector); n != nil {
-				nodes = []*html.Node{n}
-			}
-
-			var values []string
-			for _, n := range nodes {
-				var rawVal string
-				if cf.Spec.Attribute != "" {
-					rawVal = extractNodeAttr(n, cf.Spec.Attribute)
-				} else {
-					rawVal = extractNodeText(n, cf.RemoveSelector)
-				}
-				val, err := ApplyCompiledFilters(rawVal, cf.Filters, fctx)
-				if err != nil {
-					return nil, fmt.Errorf("field %q: %w", name, err)
-				}
-				if val != "" {
-					values = append(values, val)
-				}
-			}
-
-			if len(values) == 0 && cf.Spec.Default != "" {
-				values = []string{cf.Spec.Default}
-			}
-			if len(values) == 0 && (!cf.Spec.Optional || name == "title") {
-				skipRow = true
-				break
-			}
-			if len(values) > 0 {
-				rawFields[name] = values
-			}
+		rawFields, skip, err := extractHTMLFields(row, rule.FieldOrder, rule.Fields, fctx, true)
+		if err != nil {
+			return nil, err
 		}
-
-		if skipRow {
+		if skip {
 			continue
 		}
 		if item, ok := buildItem(rule.Raw.ID, rawFields, fctx.Now); ok {
@@ -101,6 +94,60 @@ func parseHTML(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, err
 		}
 	}
 	return items, nil
+}
+
+func extractHTMLFields(
+	root *html.Node,
+	order []string,
+	fields map[string]CompiledField,
+	fctx FilterContext,
+	enforceRequired bool,
+) (map[string][]string, bool, error) {
+	out := make(map[string][]string, len(fields))
+	for _, name := range order {
+		cf := fields[name]
+		var values []string
+		for _, rawVal := range extractHTMLRawValues(root, cf) {
+			val, err := ApplyCompiledFilters(rawVal, cf.Filters, fctx)
+			if err != nil {
+				return nil, false, fmt.Errorf("field %q: %w", name, err)
+			}
+			if val != "" {
+				values = append(values, val)
+			}
+		}
+
+		if len(values) == 0 && cf.Spec.Default != "" {
+			values = []string{cf.Spec.Default}
+		}
+		if enforceRequired && len(values) == 0 && (!cf.Spec.Optional || name == "title") {
+			return nil, true, nil
+		}
+		if len(values) > 0 {
+			out[name] = values
+		}
+	}
+	return out, false, nil
+}
+
+func extractHTMLRawValues(root *html.Node, cf CompiledField) []string {
+	var nodes []*html.Node
+	if cf.Selector == nil {
+		nodes = []*html.Node{root}
+	} else if cf.Spec.Multiple {
+		nodes = cascadia.QueryAll(root, cf.Selector)
+	} else if n := cascadia.Query(root, cf.Selector); n != nil {
+		nodes = []*html.Node{n}
+	}
+	raws := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if cf.Spec.Attribute != "" {
+			raws = append(raws, extractNodeAttr(n, cf.Spec.Attribute))
+		} else {
+			raws = append(raws, extractNodeText(n, cf.RemoveSelector))
+		}
+	}
+	return raws
 }
 
 func extractNodeAttr(n *html.Node, key string) string {
@@ -187,50 +234,11 @@ func parseJSON(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, []s
 	var ignoredFields map[string]int
 	items := make([]Item, 0, len(arr))
 	for _, row := range arr {
-		rawFields := make(map[string][]string, len(rule.Fields))
-		skipRow := false
-
-		for _, name := range rule.FieldOrder {
-			cf := rule.Fields[name]
-			var filtered []string
-			if cf.Spec.Path != "" {
-				fieldIgnored := false
-				for _, valNode := range lookupJSONPathAll(row, cf.Spec.Path) {
-					vals, ignored := stringifyJSONValueTrack(valNode)
-					if ignored {
-						fieldIgnored = true
-					}
-					for _, rv := range vals {
-						out, err := ApplyCompiledFilters(rv, cf.Filters, fctx)
-						if err != nil {
-							return nil, nil, fmt.Errorf("field %q: %w", name, err)
-						}
-						if out != "" {
-							filtered = append(filtered, out)
-						}
-					}
-				}
-				if fieldIgnored {
-					if ignoredFields == nil {
-						ignoredFields = make(map[string]int)
-					}
-					ignoredFields[name]++
-				}
-			}
-
-			if len(filtered) == 0 && cf.Spec.Default != "" {
-				filtered = []string{cf.Spec.Default}
-			}
-			if len(filtered) == 0 && (!cf.Spec.Optional || name == "title") {
-				skipRow = true
-				break
-			}
-			if len(filtered) > 0 {
-				rawFields[name] = filtered
-			}
+		rawFields, skip, err := extractJSONFields(row, rule.FieldOrder, rule.Fields, fctx, true, &ignoredFields)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		if skipRow {
+		if skip {
 			continue
 		}
 		if item, ok := buildItem(rule.Raw.ID, rawFields, fctx.Now); ok {
@@ -238,6 +246,68 @@ func parseJSON(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, []s
 		}
 	}
 	return items, buildNestedFieldWarnings(ignoredFields, "row"), nil
+}
+
+func extractJSONFields(
+	row any,
+	order []string,
+	fields map[string]CompiledField,
+	fctx FilterContext,
+	enforceRequired bool,
+	ignoredFields *map[string]int,
+) (map[string][]string, bool, error) {
+	out := make(map[string][]string, len(fields))
+	for _, name := range order {
+		cf := fields[name]
+		raws, ignored := extractJSONRawValuesTrack(row, cf.Spec.Path)
+		if ignored && ignoredFields != nil {
+			if *ignoredFields == nil {
+				*ignoredFields = make(map[string]int)
+			}
+			(*ignoredFields)[name]++
+		}
+		var filtered []string
+		for _, rv := range raws {
+			val, err := ApplyCompiledFilters(rv, cf.Filters, fctx)
+			if err != nil {
+				return nil, false, fmt.Errorf("field %q: %w", name, err)
+			}
+			if val != "" {
+				filtered = append(filtered, val)
+			}
+		}
+		if len(filtered) == 0 && cf.Spec.Default != "" {
+			filtered = []string{cf.Spec.Default}
+		}
+		if enforceRequired && len(filtered) == 0 && (!cf.Spec.Optional || name == "title") {
+			return nil, true, nil
+		}
+		if len(filtered) > 0 {
+			out[name] = filtered
+		}
+	}
+	return out, false, nil
+}
+
+func extractJSONRawValues(row any, path string) []string {
+	raws, _ := extractJSONRawValuesTrack(row, path)
+	return raws
+}
+
+func extractJSONRawValuesTrack(row any, path string) ([]string, bool) {
+	if path == "" {
+		return nil, false
+	}
+	var raws []string
+	ignored := false
+	for _, valNode := range lookupJSONPathAll(row, path) {
+		vals, nodeIgnored := stringifyJSONValueTrack(valNode)
+		if nodeIgnored {
+			ignored = true
+		}
+		raws = append(raws, vals...)
+	}
+	return raws, ignored
 }
 
 // resolveJSONRows resolves rows.path into a flat slice of row elements.
@@ -455,18 +525,72 @@ func (f *flexStrings) UnmarshalJSON(b []byte) error {
 
 var errScanCapReached = errors.New("scan cap reached")
 
-// StreamSearchFeed streams and filters static JSON feeds:
-// - Root object with "items" (schema=1) or "downloads" (Hydra format)
+type limitedErrorReader struct {
+	r     io.Reader
+	rem   int64
+	limit int64
+}
+
+func (l *limitedErrorReader) Read(p []byte) (int, error) {
+	if l.rem <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("decompressed feed exceeds %d bytes limit", l.limit)
+		}
+		if err == nil {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.rem {
+		p = p[:l.rem]
+	}
+	n, err := l.r.Read(p)
+	l.rem -= int64(n)
+	return n, err
+}
+
+// openDecodedJSONReader transparently gunzips (with a 128 MiB gzip-bomb cap) and strips an optional UTF-8 BOM.
+func openDecodedJSONReader(r io.Reader) (*bufio.Reader, func(), error) {
+	br := bufio.NewReader(r)
+	cleanup := func() {}
+	if magic, err := br.Peek(2); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, cleanup, fmt.Errorf("open gzip feed: %w", err)
+		}
+		cleanup = func() { _ = gz.Close() }
+		br = bufio.NewReader(&limitedErrorReader{
+			r:     gz,
+			rem:   maxFeedDecompressedBytes,
+			limit: maxFeedDecompressedBytes,
+		})
+	}
+	if bom, err := br.Peek(3); err == nil && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+	return br, cleanup, nil
+}
+
+// StreamSearchFeed streams and filters static JSON / JSON.GZ feeds:
+// - Root object with "items" (schema=1), "downloads" (Hydra), or "packages" (F-Droid index-v2)
 // - Root JSON array of FeedItem / HydraDownload entries
 func StreamSearchFeed(r io.Reader, sourceID string, q SearchQuery, scanCap int) ([]Item, error) {
 	items, _, err := StreamSearchFeedWithWarnings(r, sourceID, q, scanCap)
 	return items, err
 }
 
-// StreamSearchFeedWithWarnings streams and filters static JSON feeds while collecting non-fatal schema warnings
-// (such as nested objects/arrays encountered in scalar/list fields).
+// StreamSearchFeedWithWarnings streams and filters static JSON / JSON.GZ feeds while collecting
+// non-fatal schema warnings (such as nested objects/arrays encountered in scalar/list fields).
 func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, scanCap int) ([]Item, []string, error) {
-	dec := json.NewDecoder(skipUTF8BOM(r))
+	br, cleanup, err := openDecodedJSONReader(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cleanup()
+
+	dec := json.NewDecoder(br)
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, nil, fmt.Errorf("read feed root: %w", err)
@@ -481,6 +605,7 @@ func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, s
 	now := time.Now().UTC()
 
 	var feedName string
+	var repoBaseURL string
 	var results []Item
 	var ignoredFields map[string]int
 
@@ -529,24 +654,15 @@ func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, s
 		recordIgnored("tags", raw.Tags.ignored)
 
 		title := strings.TrimSpace(raw.Title.val)
-		if title == "" {
-			return nil
-		}
-		if !matchesQuery(title, raw.Tags.vals, queryTokens) {
+		if title == "" || !matchesQuery(title, raw.Tags.vals, queryTokens) {
 			return nil
 		}
 		platforms := normalizePlatformSlice(raw.Platform.vals)
 		if !matchesPlatform(platforms, wantPlatform) {
 			return nil
 		}
-		sizeRaw := strings.TrimSpace(raw.Size.val)
-		if sizeRaw == "" {
-			sizeRaw = strings.TrimSpace(raw.FileSize.val)
-		}
-		dateRaw := strings.TrimSpace(raw.UploadDate.val)
-		if dateRaw == "" {
-			dateRaw = strings.TrimSpace(raw.UploadDateAlt.val)
-		}
+		sizeRaw := firstNonEmpty(strings.TrimSpace(raw.Size.val), strings.TrimSpace(raw.FileSize.val))
+		dateRaw := firstNonEmpty(strings.TrimSpace(raw.UploadDate.val), strings.TrimSpace(raw.UploadDateAlt.val))
 		var pubPtr *time.Time
 		if t, ok := ParseDate(dateRaw, "", now); ok {
 			pubPtr = &t
@@ -607,6 +723,25 @@ objLoop:
 			if err := dec.Decode(&feedName); err != nil {
 				return nil, nil, err
 			}
+		case "repo":
+			var repo fdroidRepo
+			if err := dec.Decode(&repo); err != nil {
+				return nil, nil, err
+			}
+			if repo.Address != "" {
+				repoBaseURL = strings.TrimRight(strings.TrimSpace(repo.Address), "/")
+			}
+			if feedName == "" {
+				feedName = pickLocalizedText(repo.Name)
+			}
+		case "packages":
+			if err := streamFDroidPackages(dec, sourceID, queryTokens, wantPlatform, scanCap, &results); err != nil {
+				if errors.Is(err, errScanCapReached) {
+					capped = true
+					break objLoop
+				}
+				return nil, nil, err
+			}
 		case "items", "downloads":
 			if err := streamArray(dec, decodeFeedItem); err != nil {
 				if errors.Is(err, errScanCapReached) {
@@ -628,9 +763,17 @@ objLoop:
 		}
 	}
 
-	if sourceID == "" && feedName != "" {
-		for i := range results {
+	// Resolve relative F-Droid APK paths even if "packages" appeared before "repo", and backfill feedName.
+	for i := range results {
+		if sourceID == "" && feedName != "" {
 			results[i].SourceID = feedName
+		}
+		if repoBaseURL != "" && len(results[i].URIs) > 0 {
+			for j, u := range results[i].URIs {
+				if strings.HasPrefix(u, "/") {
+					results[i].URIs[j] = repoBaseURL + u
+				}
+			}
 		}
 	}
 	return results, buildNestedFieldWarnings(ignoredFields, "item"), nil
@@ -656,6 +799,13 @@ func verifyJSONStreamEnd(dec *json.Decoder, closeDelim json.Delim) error {
 	return nil
 }
 
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
 func streamArray(dec *json.Decoder, onElem func() error) error {
 	tok, err := dec.Token()
 	if err != nil {
@@ -667,6 +817,156 @@ func streamArray(dec *json.Decoder, onElem func() error) error {
 	for dec.More() {
 		if err := onElem(); err != nil {
 			return err
+		}
+	}
+	_, err = dec.Token()
+	if errors.Is(err, io.EOF) {
+		return errors.New("feed payload is truncated JSON (unclosed container)")
+	}
+	return err
+}
+
+type fdroidRepo struct {
+	Address string            `json:"address"`
+	Name    map[string]string `json:"name"`
+}
+
+type fdroidMetadata struct {
+	Name       map[string]string `json:"name"`
+	Summary    map[string]string `json:"summary"`
+	Categories []string          `json:"categories"`
+	WebSite    string            `json:"webSite"`
+}
+
+type fdroidFile struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type fdroidManifest struct {
+	VersionName string `json:"versionName"`
+	VersionCode int64  `json:"versionCode"`
+}
+
+type fdroidVersion struct {
+	Added    int64          `json:"added"`
+	File     fdroidFile     `json:"file"`
+	Manifest fdroidManifest `json:"manifest"`
+}
+
+type fdroidPackage struct {
+	Metadata fdroidMetadata           `json:"metadata"`
+	Versions map[string]fdroidVersion `json:"versions"`
+}
+
+func pickLocalizedText(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	for _, k := range []string{"zh-CN", "zh_CN", "zh", "en-US", "en_US", "en"} {
+		if v := strings.TrimSpace(m[k]); v != "" {
+			return v
+		}
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if s := strings.TrimSpace(m[k]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func streamFDroidPackages(
+	dec *json.Decoder,
+	sourceID string,
+	queryTokens []string,
+	wantPlatform string,
+	scanCap int,
+	results *[]Item,
+) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("expected fdroid packages object")
+	}
+	for dec.More() {
+		pkgKeyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		pkgID, _ := pkgKeyTok.(string)
+
+		var pkg fdroidPackage
+		if err := dec.Decode(&pkg); err != nil {
+			return err
+		}
+		if wantPlatform != "" && wantPlatform != "android" {
+			continue
+		}
+		title := firstNonEmpty(pickLocalizedText(pkg.Metadata.Name), pkgID)
+		summary := pickLocalizedText(pkg.Metadata.Summary)
+		searchTags := append([]string{pkgID, summary}, pkg.Metadata.Categories...)
+		if !matchesQuery(title, searchTags, queryTokens) {
+			continue
+		}
+		if scanCap > 0 && len(*results) >= scanCap {
+			return errScanCapReached
+		}
+
+		var (
+			bestCode  int64 = -1
+			bestAdded int64 = -1
+			bestVer   string
+			bestFile  string
+			bestSHA   string
+			bestSize  int64
+		)
+		for _, ver := range pkg.Versions {
+			if ver.Manifest.VersionCode > bestCode || (ver.Manifest.VersionCode == bestCode && ver.Added > bestAdded) {
+				bestCode = ver.Manifest.VersionCode
+				bestAdded = ver.Added
+				bestVer = strings.TrimSpace(ver.Manifest.VersionName)
+				bestFile = strings.TrimSpace(ver.File.Name)
+				bestSHA = strings.ToLower(strings.TrimSpace(ver.File.SHA256))
+				bestSize = ver.File.Size
+			}
+		}
+
+		var uris []string
+		if bestFile != "" {
+			if !strings.HasPrefix(bestFile, "/") && !isHTTPURL(bestFile) {
+				bestFile = "/" + bestFile
+			}
+			uris = []string{bestFile}
+		}
+		var pubPtr *time.Time
+		if bestAdded > 0 {
+			t := time.UnixMilli(bestAdded).UTC()
+			pubPtr = &t
+		}
+		*results = append(*results, Item{
+			SourceID:    sourceID,
+			Title:       title,
+			Description: summary,
+			Version:     bestVer,
+			Platforms:   []string{"android"},
+			SizeBytes:   bestSize,
+			PublishedAt: pubPtr,
+			PageURL:     strings.TrimSpace(pkg.Metadata.WebSite),
+			URIs:        uris,
+			SHA256:      bestSHA,
+			Tags:        pkg.Metadata.Categories,
+		})
+		if scanCap > 0 && len(*results) >= scanCap {
+			return errScanCapReached
 		}
 	}
 	_, err = dec.Token()
@@ -736,7 +1036,7 @@ func matchesPlatform(platforms []string, want string) bool {
 	return false
 }
 
-// ---------------- Normalization ----------------
+// ---------------- Normalization & Enrichment ----------------
 
 func buildItem(sourceID string, fields map[string][]string, now time.Time) (Item, bool) {
 	first := func(k string) string {
@@ -749,51 +1049,76 @@ func buildItem(sourceID string, fields map[string][]string, now time.Time) (Item
 	if title == "" {
 		return Item{}, false
 	}
-
-	var pubPtr *time.Time
-	if t, ok := ParseDate(first("date"), "", now); ok {
-		pubPtr = &t
-	}
 	item := Item{
-		SourceID:    sourceID,
-		Title:       title,
-		Description: first("description"),
-		Version:     first("version"),
-		Platforms:   normalizePlatformSlice(fields["platform"]),
-		Arch:        normalizeLowerSlice(fields["arch"]),
-		SizeRaw:     first("size"),
-		SizeBytes:   ParseSizeBytes(first("size")),
-		PublishedAt: pubPtr,
-		PageURL:     first("page_url"),
-		SHA256:      strings.ToLower(first("sha256")),
-		Tags:        fields["tags"],
-	}
-	if u := fields["download_url"]; len(u) > 0 {
-		item.URIs = append(item.URIs, u...)
-	}
-	if u := fields["uris"]; len(u) > 0 {
-		item.URIs = append(item.URIs, u...)
+		SourceID:  sourceID,
+		Title:     title,
+		DetailURL: first("detail_url"),
 	}
 	if s := first("score"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil {
 			item.Score = n
 		}
 	}
+	enrichItem(&item, fields, now)
+	return item, true
+}
 
-	known := map[string]struct{}{
-		"title": {}, "description": {}, "version": {}, "platform": {}, "arch": {},
-		"size": {}, "date": {}, "page_url": {}, "download_url": {}, "uris": {},
-		"sha256": {}, "tags": {}, "score": {},
+// enrichItem populates empty fields and appends multi-valued fields from extracted key/values.
+func enrichItem(it *Item, fields map[string][]string, now time.Time) {
+	first := func(k string) string {
+		if v := fields[k]; len(v) > 0 {
+			return v[0]
+		}
+		return ""
 	}
-	for k, v := range fields {
-		if _, ok := known[k]; !ok && len(v) > 0 {
-			if item.Extra == nil {
-				item.Extra = make(map[string]string)
-			}
-			item.Extra[k] = strings.Join(v, ", ")
+	if it.Description == "" {
+		it.Description = first("description")
+	}
+	if it.Version == "" {
+		it.Version = first("version")
+	}
+	if it.PageURL == "" {
+		it.PageURL = first("page_url")
+	}
+	if it.SHA256 == "" {
+		it.SHA256 = strings.ToLower(strings.TrimSpace(first("sha256")))
+	}
+	if it.SizeBytes == 0 {
+		if sz := first("size"); sz != "" {
+			it.SizeRaw = sz
+			it.SizeBytes = ParseSizeBytes(sz)
 		}
 	}
-	return item, true
+	if it.PublishedAt == nil {
+		if t, ok := ParseDate(first("date"), "", now); ok {
+			it.PublishedAt = &t
+		}
+	}
+	if p := normalizePlatformSlice(fields["platform"]); len(p) > 0 {
+		it.Platforms = appendUnique(it.Platforms, p...)
+	}
+	if a := normalizeLowerSlice(fields["arch"]); len(a) > 0 {
+		it.Arch = appendUnique(it.Arch, a...)
+	}
+	if u := fields["download_url"]; len(u) > 0 {
+		it.URIs = appendUnique(it.URIs, u...)
+	}
+	if u := fields["uris"]; len(u) > 0 {
+		it.URIs = appendUnique(it.URIs, u...)
+	}
+	if tg := fields["tags"]; len(tg) > 0 {
+		it.Tags = appendUnique(it.Tags, tg...)
+	}
+	for k, v := range fields {
+		if _, ok := knownItemFields[k]; !ok && len(v) > 0 {
+			if it.Extra == nil {
+				it.Extra = make(map[string]string)
+			}
+			if _, exists := it.Extra[k]; !exists {
+				it.Extra[k] = strings.Join(v, ", ")
+			}
+		}
+	}
 }
 
 func normalizeLowerSlice(in []string) []string {

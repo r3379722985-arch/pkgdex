@@ -3,4 +3,10 @@
 *.exe
 *.test
 *.out
+*.apk
 .pkgdex-cache/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/app/libs/*-sources.jar

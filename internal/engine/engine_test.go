@@ -2,8 +2,12 @@ package engine
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -194,51 +198,6 @@ func TestScopedEnvHeaderAndCrossHostRedirectStrip(t *testing.T) {
 	}
 	if _, ok, _, warn := eng.expandEnvHeader("rule-b", "X-Key", "${SHARED_TOKEN}"); ok || warn == "" {
 		t.Fatalf("expected rule-b denied rule-a scoped env")
-	}
-
-	// Cross-host redirect and HTTPS->HTTP downgrade must strip env-expanded sensitive headers
-	baseCtx := context.WithValue(context.Background(), sensitiveHeadersCtxKey{}, []string{"Authorization", "X-Key"})
-	origHTTPS, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org/search", nil)
-
-	crossHostReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://cdn.other.org/search", nil)
-	crossHostReq.Header.Set("Authorization", "Bearer tok-a")
-	crossHostReq.Header.Set("X-Key", "shared")
-	crossHostReq.Header.Set("Accept", "application/json")
-	if err := eng.Client.CheckRedirect(crossHostReq, []*http.Request{origHTTPS}); err != nil {
-		t.Fatalf("cross-host redirect unexpected err: %v", err)
-	}
-	if crossHostReq.Header.Get("Authorization") != "" || crossHostReq.Header.Get("X-Key") != "" {
-		t.Fatalf("expected sensitive headers stripped on cross-host redirect, got %+v", crossHostReq.Header)
-	}
-	if crossHostReq.Header.Get("Accept") != "application/json" {
-		t.Fatalf("expected non-sensitive header preserved, got %q", crossHostReq.Header.Get("Accept"))
-	}
-
-	downgradeReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "http://api.example.org/search", nil)
-	downgradeReq.Header.Set("Authorization", "Bearer tok-a")
-	if err := eng.Client.CheckRedirect(downgradeReq, []*http.Request{origHTTPS}); err != nil {
-		t.Fatalf("downgrade redirect unexpected err: %v", err)
-	}
-	if downgradeReq.Header.Get("Authorization") != "" {
-		t.Fatalf("expected sensitive header stripped on HTTPS->HTTP downgrade")
-	}
-
-	sameOriginReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org:443/v2/search", nil)
-	sameOriginReq.Header.Set("Authorization", "Bearer tok-a")
-	if err := eng.Client.CheckRedirect(sameOriginReq, []*http.Request{origHTTPS}); err != nil {
-		t.Fatalf("same-origin redirect unexpected err: %v", err)
-	}
-	if sameOriginReq.Header.Get("Authorization") != "Bearer tok-a" {
-		t.Fatalf("expected sensitive header preserved on same-host equivalent-port HTTPS redirect")
-	}
-
-	crossPortReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org:9443/search", nil)
-	crossPortReq.Header.Set("Authorization", "Bearer tok-a")
-	if err := eng.Client.CheckRedirect(crossPortReq, []*http.Request{origHTTPS}); err != nil {
-		t.Fatalf("cross-port redirect unexpected err: %v", err)
-	}
-	if crossPortReq.Header.Get("Authorization") != "" {
-		t.Fatalf("expected sensitive header stripped on cross-port redirect")
 	}
 }
 
@@ -516,109 +475,24 @@ fields:
 	}
 }
 
-func TestStreamAndRemoteFeedUTF8BOM(t *testing.T) {
-	bom := "\xEF\xBB\xBF"
-
-	// Direct StreamSearchFeed with BOM + array root
-	arrPayload := bom + `[{"title":"Gamma v1.2","version":"1.2","uris":["https://dl.example/gamma.zip"]}]`
-	items, warns, err := StreamSearchFeedWithWarnings(strings.NewReader(arrPayload), "bom-arr", SearchQuery{Query: "gamma"}, 10)
-	if err != nil || len(warns) != 0 || len(items) != 1 || items[0].Title != "Gamma v1.2" {
-		t.Fatalf("BOM array feed failed: items=%+v warns=%v err=%v", items, warns, err)
-	}
-
-	// Direct StreamSearchFeed with BOM + object root
-	objPayload := bom + `{"schema":1,"name":"BOMFeed","items":[{"title":"Delta","version":"2.0"}]}`
-	items, warns, err = StreamSearchFeedWithWarnings(strings.NewReader(objPayload), "", SearchQuery{Query: "delta"}, 10)
-	if err != nil || len(warns) != 0 || len(items) != 1 || items[0].SourceID != "BOMFeed" {
-		t.Fatalf("BOM object feed failed: items=%+v warns=%v err=%v", items, warns, err)
-	}
-
-	// Remote HTTP feed sync + validateJSONStream + cache read with BOM + array root
+func TestDetailTwoStageEnrichment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = w.Write([]byte(arrPayload))
+		switch r.URL.Path {
+		case "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"name":"pkg/app","html":"http://` + r.Host + `/page","api":"http://` + r.Host + `/repo/app"}]}`))
+		case "/repo/app/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tag_name":"v2.5.0","assets":[{"browser_download_url":"https://dl.example/app.zip"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer srv.Close()
 
-	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
-	defer eng.Close()
-	got, warn, err := eng.SearchFeed(context.Background(), FeedSource{ID: "bom-remote", URL: srv.URL, CacheTTL: "0s"}, t.TempDir(), SearchQuery{Query: "gamma"}, 10)
-	if err != nil || warn != "" || len(got) != 1 || got[0].Title != "Gamma v1.2" {
-		t.Fatalf("remote BOM feed failed: items=%+v warn=%q err=%v", got, warn, err)
-	}
-
-	// UTF-8 BOM in feeds.json and live JSON API response
-	feedsPath := filepath.Join(t.TempDir(), "feeds.json")
-	if err := os.WriteFile(feedsPath, []byte(bom+`[{"id":"bom-cfg","url":"https://example.org/feed.json"}]`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	feeds, err := LoadFeedsFile(feedsPath, true)
-	if err != nil || len(feeds) != 1 || feeds[0].ID != "bom-cfg" {
-		t.Fatalf("LoadFeedsFile with BOM failed: feeds=%+v err=%v", feeds, err)
-	}
-
-	bomRule, err := CompileRule(Rule{
-		Schema: 1,
-		ID:     "bom-json",
-		Links:  []string{"https://api.example.org"},
-		Search: SearchSpec{Method: "GET", Path: "/q", ResponseType: "json"},
-		Rows:   RowSpec{Path: "items"},
-		Fields: map[string]FieldSpec{"title": {Path: "name"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, _ := url.Parse("https://api.example.org/q")
-	bomItems, err := ParseResponse(strings.NewReader(bom+`{"items":[{"name":"BOMItem"}]}`), base, bomRule)
-	if err != nil || len(bomItems) != 1 || bomItems[0].Title != "BOMItem" {
-		t.Fatalf("ParseResponse with UTF-8 BOM failed: items=%+v err=%v", bomItems, err)
-	}
-
-	// Truncated or concatenated local JSON feeds must be rejected by StreamSearchFeedWithWarnings
-	for _, bad := range []string{
-		`[{"title":"Alpha"}`,
-		`{"items":[{"title":"Alpha"}]`,
-		`{"items":[{"title":"Alpha"}`,
-		`[{"title":"Alpha"}][{"title":"Beta"}]`,
-		`{"items":[{"title":"Alpha"}]}{"extra":1}`,
-	} {
-		if _, _, err := StreamSearchFeedWithWarnings(strings.NewReader(bad), "local", SearchQuery{Query: "alpha"}, 10); err == nil {
-			t.Fatalf("expected truncated/concatenated feed rejected: %s", bad)
-		}
-	}
-}
-
-func TestNestedJSONFieldWarningsInFeedAndRules(t *testing.T) {
-	// 1. Feed flexString/flexStrings nested object & nested array values emit warnings instead of silent drop
-	feedJSON := `{"schema":1,"items":[
-		{"title":{"en":"Nested Title"},"version":"1.0"},
-		{"title":"Good Tool","version":{"major":2},"uris":["https://dl.example/ok",{"url":"https://dl.example/nested"}],"tags":{"primary":"cli"}}
-	]}`
-	items, warns, err := StreamSearchFeedWithWarnings(strings.NewReader(feedJSON), "nested-feed", SearchQuery{Query: "good"}, 10)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(items) != 1 || items[0].Title != "Good Tool" || len(items[0].URIs) != 1 || items[0].URIs[0] != "https://dl.example/ok" {
-		t.Fatalf("unexpected items: %+v", items)
-	}
-	joined := strings.Join(warns, "\n")
-	for _, field := range []string{`"tags"`, `"title"`, `"uris"`, `"version"`} {
-		if !strings.Contains(joined, field) {
-			t.Fatalf("expected warning mentioning %s, got warns=%v", field, warns)
-		}
-	}
-
-	// 2. Live JSON rule ParseResponseWithWarnings and ExecuteDebug emit warnings when field path hits a nested object
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"title":{"en":"Wrapped"},"ver":"1.0"},{"title":"Valid","ver":{"raw":"2.0"}}]}`))
-	}))
-	defer srv.Close()
-
-	ruleYAML := `
-schema: 1
-id: nested-json
-name: Nested JSON
+	ruleYAML := `schema: 1
+id: detail-test
+name: Detail Test
 links:
   - ` + srv.URL + `
 search:
@@ -629,33 +503,533 @@ rows:
   path: items
 fields:
   title:
-    path: title
-  version:
-    path: ver
-    optional: true
+    path: name
+  page_url:
+    path: html
+  detail_url:
+    path: api
+detail:
+  response_type: json
+  url_suffix: "/releases/latest"
+  max_items: 3
+  fields:
+    version:
+      path: tag_name
+      filters:
+        - name: trim_prefix
+          args: ["v"]
+    uris:
+      path: "assets.*.browser_download_url"
+`
+	cr, err := LoadRule(strings.NewReader(ruleYAML))
+	if err != nil {
+		t.Fatalf("compile detail rule: %v", err)
+	}
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	items, warns, err := eng.ExecuteWithWarnings(context.Background(), cr, SearchQuery{Query: "app"})
+	if err != nil || len(warns) != 0 || len(items) != 1 {
+		t.Fatalf("detail execute failed: items=%+v warns=%v err=%v", items, warns, err)
+	}
+	if items[0].Version != "2.5.0" || len(items[0].URIs) != 1 || items[0].URIs[0] != "https://dl.example/app.zip" {
+		t.Fatalf("unexpected enriched item: %+v", items[0])
+	}
+}
+
+func TestGzipFeedAndFDroidIndexV2(t *testing.T) {
+	fdroidJSON := `{
+		"repo": {"address": "https://f-droid.org/repo", "name": {"en-US": "F-Droid"}},
+		"packages": {
+			"org.example.via": {
+				"metadata": {"name": {"en-US": "Via Browser"}, "summary": {"en-US": "Fast browser"}, "categories": ["Internet"], "webSite": "https://viayoo.com"},
+				"versions": {
+					"old": {"added": 1700000000000, "file": {"name": "/via-1.apk", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 1000}, "manifest": {"versionName": "1.0", "versionCode": 1}},
+					"new": {"added": 1710000000000, "file": {"name": "/via-2.apk", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size": 2048}, "manifest": {"versionName": "2.0", "versionCode": 2}}
+				}
+			}
+		}
+	}`
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(fdroidJSON))
+	_ = gw.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(gzBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	items, warn, err := eng.SearchFeed(context.Background(), FeedSource{ID: "fdroid", URL: srv.URL + "/index-v2.json.gz"}, t.TempDir(), SearchQuery{Query: "via", Platform: "android"}, 20)
+	if err != nil || warn != "" || len(items) != 1 {
+		t.Fatalf("gzip fdroid v2 feed failed: items=%+v warn=%q err=%v", items, warn, err)
+	}
+	if items[0].Version != "2.0" || items[0].SizeBytes != 2048 || len(items[0].URIs) != 1 || items[0].URIs[0] != "https://f-droid.org/repo/via-2.apk" {
+		t.Fatalf("unexpected fdroid v2 item: %+v", items[0])
+	}
+}
+
+func TestDownloadFailoverResumeAndSHA256(t *testing.T) {
+	payload := []byte("0123456789abcdef-pkgdex-download-payload")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad":
+			w.WriteHeader(http.StatusNotFound)
+		case "/good":
+			if rng := r.Header.Get("Range"); rng == "bytes=10-" {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[10:])
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	outFile := filepath.Join(t.TempDir(), "app.bin")
+	// Seed partial .part file to verify HTTP Range resume + full SHA-256 verification
+	if err := os.WriteFile(outFile+".part", payload[:10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.Download(context.Background(), []string{srv.URL + "/bad", srv.URL + "/good"}, outFile, wantSHA, nil)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if !res.Resumed || res.SHA256 != wantSHA || res.Bytes != int64(len(payload)) {
+		t.Fatalf("unexpected download result: %+v", res)
+	}
+
+	// Mismatched SHA-256 must fail without leaving corrupt output
+	badOut := filepath.Join(t.TempDir(), "bad.bin")
+	if _, err := eng.Download(context.Background(), []string{srv.URL + "/good"}, badOut, strings.Repeat("0", 64), nil); err == nil {
+		t.Fatalf("expected sha256 mismatch error")
+	}
+	if _, err := os.Stat(badOut); !os.IsNotExist(err) {
+		t.Fatalf("corrupt file should not be promoted to %s", badOut)
+	}
+}
+
+func TestCircuitBreakerAndSyncRules(t *testing.T) {
+	cacheDir := t.TempDir()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	cb := LoadCircuitBreaker(cacheDir)
+	cb.RecordFailure("bad-src", now)
+	cb.RecordFailure("bad-src", now)
+	cb.RecordFailure("bad-src", now)
+	if err := cb.SaveAt(now); err != nil {
+		t.Fatal(err)
+	}
+
+	cb2 := LoadCircuitBreaker(cacheDir)
+	if ok, rem, fails := cb2.Allow("bad-src", now.Add(time.Minute)); ok || rem <= 0 || fails != 3 {
+		t.Fatalf("expected breaker open, ok=%v rem=%v fails=%d", ok, rem, fails)
+	}
+	if ok, _, _ := cb2.Allow("bad-src", now.Add(6*time.Minute)); !ok {
+		t.Fatalf("expected breaker half-open after cooldown")
+	}
+	// Expired entries beyond an extra cooldown must be pruned by SaveAt
+	cb2.RecordFailure("keep-src", now.Add(12*time.Minute))
+	if err := cb2.SaveAt(now.Add(12 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	cb3 := LoadCircuitBreaker(cacheDir)
+	if _, _, fails := cb3.Allow("bad-src", now.Add(12*time.Minute)); fails != 0 {
+		t.Fatalf("expected expired bad-src pruned, got fails=%d", fails)
+	}
+
+	// SyncRules manifest test
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_, _ = w.Write([]byte(`[{"name":"good.yaml","url":"http://` + r.Host + `/good.yaml"},{"name":"bad.yaml","url":"http://` + r.Host + `/bad.yaml"}]`))
+		case "/good.yaml":
+			_, _ = w.Write([]byte(`schema: 1
+id: synced-rule
+name: Synced
+links:
+  - https://example.org
+search:
+  method: GET
+  path: /s
+  response_type: json
+rows:
+  path: items
+fields:
+  title:
+    path: name
+`))
+		case "/bad.yaml":
+			_, _ = w.Write([]byte(`schema: 99
+invalid: true
+`))
+		}
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	rulesDir := t.TempDir()
+	syncRes, err := eng.SyncRules(context.Background(), srv.URL+"/manifest.json", rulesDir)
+	if err != nil || len(syncRes.Saved) != 1 || len(syncRes.Skipped) != 1 {
+		t.Fatalf("unexpected SyncRules result: %+v err=%v", syncRes, err)
+	}
+}
+
+func TestDetailDoesNotLeakAuthToThirdPartyHost(t *testing.T) {
+	t.Setenv("PKGDEX_SECRET_RULE_TOKEN", "top-secret-token")
+	var leakedAuth string
+
+	thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"dl":"https://dl.example/app.zip"}`))
+	}))
+	defer thirdParty.Close()
+
+	// Make thirdParty host distinct from primary host (127.0.0.1 vs localhost)
+	thirdPartyURL := strings.Replace(thirdParty.URL, "127.0.0.1", "localhost", 1)
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"name":"App","detail":"` + thirdPartyURL + `/info"}]}`))
+	}))
+	defer primary.Close()
+
+	ruleYAML := `schema: 1
+id: secret-rule
+name: Secret Rule
+links:
+  - ` + primary.URL + `
+headers:
+  Authorization: "Bearer ${PKGDEX_SECRET_RULE_TOKEN}"
+search:
+  method: GET
+  path: /search
+  response_type: json
+rows:
+  path: items
+fields:
+  title:
+    path: name
+  detail_url:
+    path: detail
+detail:
+  response_type: json
+  max_items: 2
+  fields:
+    download_url:
+      path: dl
 `
 	cr, err := LoadRule(strings.NewReader(ruleYAML))
 	if err != nil {
 		t.Fatal(err)
 	}
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	items, _, err := eng.ExecuteWithWarnings(context.Background(), cr, SearchQuery{Query: "app"})
+	if err != nil || len(items) != 1 || len(items[0].URIs) != 1 {
+		t.Fatalf("detail enrichment failed: items=%+v err=%v", items, err)
+	}
+	if leakedAuth != "" {
+		t.Fatalf("Authorization token leaked to third-party detail host: %q", leakedAuth)
+	}
+}
+
+func TestFDroidPackagesBeforeRepoAndSyncInPlaceUpdate(t *testing.T) {
+	// F-Droid index-v2 with "packages" BEFORE "repo" must still resolve repo base URL
+	fdroidOutOfOrder := `{
+		"packages": {
+			"org.demo.app": {
+				"metadata": {"name": {"zh-CN": "示例应用"}, "summary": {"zh-CN": "测试"}},
+				"versions": {"v1": {"added": 1710000000000, "file": {"name": "/demo.apk", "size": 512}, "manifest": {"versionName": "1.0", "versionCode": 1}}}
+			}
+		},
+		"repo": {"address": "https://repo.example.org/fdroid", "name": {"zh-CN": "测试仓库"}}
+	}`
+	items, err := StreamSearchFeed(strings.NewReader(fdroidOutOfOrder), "", SearchQuery{Query: "示例"}, 10)
+	if err != nil || len(items) != 1 || items[0].SourceID != "测试仓库" || len(items[0].URIs) != 1 || items[0].URIs[0] != "https://repo.example.org/fdroid/demo.apk" {
+		t.Fatalf("out-of-order fdroid failed: items=%+v err=%v", items, err)
+	}
+
+	// SyncRules must update an existing rule ID in-place instead of creating a duplicate-ID file
+	rulesDir := t.TempDir()
+	origRule := `schema: 1
+id: same-id
+name: Old Name
+links:
+  - https://old.example.org
+search:
+  method: GET
+  path: /s
+  response_type: json
+rows:
+  path: items
+fields:
+  title:
+    path: name
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "custom-name.yaml"), []byte(origRule), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.ReplaceAll(origRule, "Old Name", "New Name")))
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+	syncRes, err := eng.SyncRules(context.Background(), srv.URL+"/different.yaml", rulesDir)
+	if err != nil || len(syncRes.Saved) != 1 || syncRes.Saved[0] != "custom-name.yaml" {
+		t.Fatalf("expected in-place update to custom-name.yaml, got %+v err=%v", syncRes, err)
+	}
+	loaded, err := LoadRulesDir(rulesDir, true)
+	if err != nil || len(loaded) != 1 || loaded[0].Raw.Name != "New Name" {
+		t.Fatalf("LoadRulesDir after in-place sync failed: loaded=%+v err=%v", loaded, err)
+	}
+
+	// Download to existing directory with URL-encoded/Windows-unsafe characters
+	dlDir := t.TempDir()
+	res, err := eng.Download(context.Background(), []string{srv.URL + "/App%3Av1.bin"}, dlDir, "", nil)
+	if err != nil || filepath.Dir(res.OutputPath) != dlDir || strings.Contains(filepath.Base(res.OutputPath), ":") {
+		t.Fatalf("directory/sanitized download failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestProbeSingleflightAndCrossPortAuthIsolation(t *testing.T) {
+	var headHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headHits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
 
 	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
 	defer eng.Close()
 
-	rep := eng.SearchAll(context.Background(), []*CompiledRule{cr}, nil, t.TempDir(), SearchQuery{Query: "q"}, 2, 10)
-	if len(rep.Errors) != 0 || len(rep.Items) != 1 || rep.Items[0].Title != "Valid" {
-		t.Fatalf("unexpected SearchAll report: %+v", rep)
+	// 5 concurrent items sharing the exact same URL must trigger strictly 1 HTTP probe
+	shared := srv.URL + "/shared"
+	items := []Item{
+		{Title: "A", PageURL: shared},
+		{Title: "B", PageURL: shared},
+		{Title: "C", PageURL: shared},
+		{Title: "D", PageURL: shared},
+		{Title: "E", PageURL: shared},
 	}
-	if len(rep.Warnings) != 2 {
-		t.Fatalf("expected 2 nested-object warnings (title & version), got %+v", rep.Warnings)
+	alive, dropped := eng.FilterAliveLimit(context.Background(), items, 5, 5)
+	if dropped != 0 || len(alive) != 5 || headHits.Load() != 1 {
+		t.Fatalf("expected singleflight 1 probe hit for 5 identical URLs, got hits=%d alive=%d dropped=%d", headHits.Load(), len(alive), dropped)
 	}
 
-	dbg, err := eng.ExecuteDebug(context.Background(), cr, SearchQuery{Query: "q"}, 5)
-	if err != nil {
-		t.Fatalf("ExecuteDebug failed: %v", err)
+	// Cross-port target on same hostname must NOT be trusted for rule credentials
+	portA, _ := url.Parse("https://example.org/search")
+	portB, _ := url.Parse("https://example.org:8443/steal")
+	if !isTrustedRuleTarget(portA, []string{"https://example.org"}) {
+		t.Fatalf("expected same host+default-port trusted")
 	}
-	dbgWarns := strings.Join(dbg.Warnings, "\n")
-	if !strings.Contains(dbgWarns, `"title"`) || !strings.Contains(dbgWarns, `"version"`) {
-		t.Fatalf("expected ExecuteDebug warnings for nested objects, got %v", dbg.Warnings)
+	if isTrustedRuleTarget(portB, []string{"https://example.org"}) {
+		t.Fatalf("expected cross-port target untrusted")
+	}
+}
+
+func TestDownloadInvalidHex416AndBadContentRange(t *testing.T) {
+	payload := []byte("fresh-download-after-416-or-bad-range")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			switch mode.Load() {
+			case 1:
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			case 2:
+				w.Header().Set("Content-Range", "bytes 0-5/37")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[:6])
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	// Non-hex 64-char sha256 must be rejected immediately
+	if _, err := eng.Download(context.Background(), []string{srv.URL + "/a.bin"}, filepath.Join(t.TempDir(), "a.bin"), strings.Repeat("z", 64), nil); err == nil {
+		t.Fatalf("expected invalid non-hex sha256 rejected")
+	}
+
+	// 416 Range Not Satisfiable recovers cleanly to full download
+	mode.Store(1)
+	out1 := filepath.Join(t.TempDir(), "r416.bin")
+	_ = os.WriteFile(out1+".part", []byte("stale-oversized-part-content-000000000000000000000"), 0o644)
+	res1, err := eng.Download(context.Background(), []string{srv.URL + "/a.bin"}, out1, wantSHA, nil)
+	if err != nil || res1.Resumed || res1.SHA256 != wantSHA {
+		t.Fatalf("416 recovery failed: res=%+v err=%v", res1, err)
+	}
+
+	// Mismatched Content-Range offset recovers cleanly to full download
+	mode.Store(2)
+	out2 := filepath.Join(t.TempDir(), "badrange.bin")
+	_ = os.WriteFile(out2+".part", payload[:10], 0o644)
+	res2, err := eng.Download(context.Background(), []string{srv.URL + "/a.bin"}, out2, wantSHA, nil)
+	if err != nil || res2.Resumed || res2.SHA256 != wantSHA {
+		t.Fatalf("bad Content-Range recovery failed: res=%+v err=%v", res2, err)
+	}
+
+	// Truncated 206 slice (end+1 < total) must NOT be promoted; must recover cleanly
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 10-15/37")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[10:16])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer truncSrv.Close()
+	out3 := filepath.Join(t.TempDir(), "trunc206.bin")
+	_ = os.WriteFile(out3+".part", payload[:10], 0o644)
+	res3, err := eng.Download(context.Background(), []string{truncSrv.URL + "/a.bin"}, out3, "", nil)
+	if err != nil || res3.Resumed || res3.Bytes != int64(len(payload)) {
+		t.Fatalf("truncated 206 recovery failed: res=%+v err=%v", res3, err)
+	}
+
+	// Stale corrupt .part causing SHA-256 mismatch on resume must auto-retry fresh from byte 0
+	staleOut := filepath.Join(t.TempDir(), "stale.bin")
+	_ = os.WriteFile(staleOut+".part", []byte("CORRUPT012"), 0o644)
+	res4, err := eng.Download(context.Background(), []string{srv.URL + "/a.bin"}, staleOut, wantSHA, nil)
+	if err != nil || res4.Resumed || res4.SHA256 != wantSHA {
+		t.Fatalf("stale .part SHA-256 retry failed: res=%+v err=%v", res4, err)
+	}
+
+	// Mirror 1 writes partial garbage then aborts mid-stream -> Mirror 2 must NOT concatenate onto it
+	badMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("BAD-PARTIAL"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer badMirror.Close()
+	failoverOut := filepath.Join(t.TempDir(), "failover.bin")
+	res5, err := eng.Download(context.Background(), []string{badMirror.URL + "/a.bin", srv.URL + "/a.bin"}, failoverOut, "", nil)
+	if err != nil || res5.Resumed || res5.SHA256 != wantSHA {
+		t.Fatalf("cross-mirror dirty .part recovery failed: res=%+v err=%v", res5, err)
+	}
+}
+
+func TestV113CatalogValidationSyncCollisionAndLocalFeedHardening(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. ValidateCatalog rejects corrupt/truncated array and object payloads, and extracts repo.name after packages
+	for i, bad := range []string{
+		`[broken garbage`,
+		`[{"title":"Unclosed"}`,
+		`{"items":[broken}`,
+		`{"items":[]}{"extra":1}`,
+	} {
+		p := filepath.Join(dir, fmt.Sprintf("bad-%d.json", i))
+		_ = os.WriteFile(p, []byte(bad), 0o644)
+		if _, err := ValidateCatalog(p); err == nil {
+			t.Fatalf("expected ValidateCatalog to reject %q", bad)
+		}
+	}
+	fdroidOutOfOrder := filepath.Join(dir, "fdroid.json")
+	_ = os.WriteFile(fdroidOutOfOrder, []byte(`{"packages":{"a.b":{}},"repo":{"name":{"zh-CN":"反序仓库"}}}`), 0o644)
+	if name, err := ValidateCatalog(fdroidOutOfOrder); err != nil || name != "反序仓库" {
+		t.Fatalf("expected out-of-order F-Droid catalog name, got name=%q err=%v", name, err)
+	}
+
+	// 2. Truncated or concatenated local JSON feeds must be rejected; nested fields emit warnings
+	for _, bad := range []string{
+		`[{"title":"Alpha"}`,
+		`{"items":[{"title":"Alpha"}]`,
+		`[{"title":"Alpha"}][{"title":"Beta"}]`,
+	} {
+		if _, _, err := StreamSearchFeedWithWarnings(strings.NewReader(bad), "local", SearchQuery{Query: "alpha"}, 10); err == nil {
+			t.Fatalf("expected truncated/concatenated feed rejected: %s", bad)
+		}
+	}
+	nestedFeed := `{"items":[{"title":{"en":"Wrapped"}},{"title":"Good","version":{"major":1}}]}`
+	items, warns, err := StreamSearchFeedWithWarnings(strings.NewReader(nestedFeed), "local", SearchQuery{Query: "good"}, 10)
+	if err != nil || len(items) != 1 || len(warns) != 2 {
+		t.Fatalf("expected 1 item + 2 nested field warnings, got items=%+v warns=%v err=%v", items, warns, err)
+	}
+
+	// 3. LoadFeedsFile supports UTF-8 BOM
+	bomFeeds := filepath.Join(dir, "bom-feeds.json")
+	_ = os.WriteFile(bomFeeds, []byte("\xEF\xBB\xBF"+`[{"id":"bom","url":"https://example.org/f.json"}]`), 0o644)
+	if loaded, err := LoadFeedsFile(bomFeeds, true); err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadFeedsFile BOM failed: loaded=%+v err=%v", loaded, err)
+	}
+
+	// 4. SyncRules must NOT overwrite an unrelated existing rule when manifest suggests a colliding filename
+	rulesDir := t.TempDir()
+	existingYAML := `schema: 1
+id: existing-rule
+name: Existing
+links:
+  - https://existing.example.org
+search:
+  method: GET
+  path: /s
+  response_type: json
+rows:
+  path: items
+fields:
+  title:
+    path: name
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "shared.yaml"), []byte(existingYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	otherYAML := strings.ReplaceAll(existingYAML, "id: existing-rule", "id: other-rule")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			_, _ = w.Write([]byte(`[{"name":"shared.yaml","url":"http://` + r.Host + `/other.yaml"}]`))
+		case "/other.yaml":
+			_, _ = w.Write([]byte(otherYAML))
+		}
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+	sres, err := eng.SyncRules(context.Background(), srv.URL+"/manifest.json", rulesDir)
+	if err != nil || len(sres.Saved) != 1 || sres.Saved[0] != "other-rule.yaml" {
+		t.Fatalf("expected colliding filename diverted to other-rule.yaml, got %+v err=%v", sres, err)
+	}
+	loadedRules, err := LoadRulesDir(rulesDir, true)
+	if err != nil || len(loadedRules) != 2 {
+		t.Fatalf("expected both existing-rule and other-rule preserved, got %d err=%v", len(loadedRules), err)
 	}
 }

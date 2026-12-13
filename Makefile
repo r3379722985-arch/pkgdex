@@ -1,5 +1,5 @@
 APP := pkgdex
-VERSION := 1.0.8
+VERSION := 1.1.3
 LDFLAGS := -s -w -X pkgdex/internal/engine.Version=$(VERSION)
 
 .PHONY: build test test-race vet tidy clean

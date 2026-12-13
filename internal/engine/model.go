@@ -3,7 +3,7 @@ package engine
 import "time"
 
 // Version is injected at build time via -ldflags "-X pkgdex/internal/engine.Version=..."
-var Version = "1.0.8"
+var Version = "1.1.3"
 
 func UserAgent() string {
 	return "pkgdex/" + Version
@@ -20,6 +20,15 @@ type Rule struct {
 	Search    SearchSpec           `yaml:"search"`
 	Rows      RowSpec              `yaml:"rows"`
 	Fields    map[string]FieldSpec `yaml:"fields"`
+	Detail    *DetailSpec          `yaml:"detail,omitempty"`
+}
+
+// DetailSpec configures optional second-stage enrichment fetched from each item's detail_url/page_url.
+type DetailSpec struct {
+	ResponseType string               `yaml:"response_type"` // html | json (defaults to search.response_type)
+	URLSuffix    string               `yaml:"url_suffix"`    // Optional path suffix appended to detail URL
+	MaxItems     int                  `yaml:"max_items"`     // Max top items to enrich (default 5)
+	Fields       map[string]FieldSpec `yaml:"fields"`
 }
 
 type RateLimitSpec struct {
@@ -58,7 +67,7 @@ type FilterSpec struct {
 	Args []string `yaml:"args"`
 }
 
-// FeedSource defines a remote or local static JSON index subscription.
+// FeedSource defines a remote or local static JSON / JSON.GZ index subscription.
 type FeedSource struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -79,6 +88,7 @@ type Item struct {
 	SizeBytes   int64             `json:"size_bytes,omitempty"`
 	PublishedAt *time.Time        `json:"published_at,omitempty"`
 	PageURL     string            `json:"page_url,omitempty"`
+	DetailURL   string            `json:"-"`
 	URIs        []string          `json:"uris,omitempty"`
 	SHA256      string            `json:"sha256,omitempty"`
 	Tags        []string          `json:"tags,omitempty"`

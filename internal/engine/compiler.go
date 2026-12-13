@@ -15,6 +15,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const defaultDetailMaxItems = 5
+
 // CompiledRule is an immutable, pre-validated and pre-compiled rule instance.
 type CompiledRule struct {
 	Raw         Rule
@@ -23,6 +25,15 @@ type CompiledRule struct {
 	RowSelector cascadia.Matcher
 	FieldOrder  []string
 	Fields      map[string]CompiledField
+	Detail      *CompiledDetail
+}
+
+type CompiledDetail struct {
+	ResponseType string
+	URLSuffix    string
+	MaxItems     int
+	FieldOrder   []string
+	Fields       map[string]CompiledField
 }
 
 type CompiledField struct {
@@ -146,13 +157,8 @@ func CompileRule(raw Rule) (*CompiledRule, error) {
 	if p == "" {
 		p = "/"
 	} else {
-		if strings.HasPrefix(p, "//") || strings.Contains(p, "\\") {
-			return nil, fmt.Errorf("invalid search.path %q: protocol-relative or backslash paths are forbidden", raw.Search.Path)
-		}
-		probePath := strings.NewReplacer("{{.Query}}", "q", "{{.Platform}}", "p").Replace(p)
-		pu, err := url.Parse(probePath)
-		if err != nil || pu.IsAbs() || pu.Host != "" || pu.Fragment != "" {
-			return nil, fmt.Errorf("invalid search.path %q: must be a relative path", raw.Search.Path)
+		if err := validateRelativePath(p, "search.path"); err != nil {
+			return nil, err
 		}
 	}
 	raw.Search.Path = p
@@ -161,7 +167,6 @@ func CompileRule(raw Rule) (*CompiledRule, error) {
 		Raw:      raw,
 		Method:   method,
 		BodyType: bodyType,
-		Fields:   make(map[string]CompiledField, len(raw.Fields)),
 	}
 
 	switch raw.Search.ResponseType {
@@ -184,45 +189,113 @@ func CompileRule(raw Rule) (*CompiledRule, error) {
 		return nil, errors.New("fields.title is required")
 	}
 
-	order := make([]string, 0, len(raw.Fields))
-	for name := range raw.Fields {
+	order, fields, err := compileFieldsMap(raw.Fields, raw.Search.ResponseType, "")
+	if err != nil {
+		return nil, err
+	}
+	cr.FieldOrder = order
+	cr.Fields = fields
+
+	if raw.Detail != nil {
+		cd, err := compileDetail(raw.Detail, raw.Search.ResponseType)
+		if err != nil {
+			return nil, err
+		}
+		cr.Detail = cd
+	}
+
+	return cr, nil
+}
+
+func validateRelativePath(p, label string) error {
+	if strings.HasPrefix(p, "//") || strings.Contains(p, "\\") {
+		return fmt.Errorf("invalid %s %q: protocol-relative or backslash paths are forbidden", label, p)
+	}
+	probePath := strings.NewReplacer("{{.Query}}", "q", "{{.Platform}}", "p").Replace(p)
+	pu, err := url.Parse(probePath)
+	if err != nil || pu.IsAbs() || pu.Host != "" || pu.Fragment != "" {
+		return fmt.Errorf("invalid %s %q: must be a relative path", label, p)
+	}
+	return nil
+}
+
+func compileFieldsMap(specs map[string]FieldSpec, responseType, prefix string) ([]string, map[string]CompiledField, error) {
+	order := make([]string, 0, len(specs))
+	for name := range specs {
 		order = append(order, name)
 	}
 	sort.Strings(order)
-	cr.FieldOrder = order
 
+	compiled := make(map[string]CompiledField, len(specs))
 	for _, name := range order {
-		spec := raw.Fields[name]
+		spec := specs[name]
 		cf := CompiledField{Spec: spec}
-		if raw.Search.ResponseType == "html" {
+		if responseType == "html" {
 			if spec.Selector != "" {
 				sel, err := cascadia.ParseGroup(spec.Selector)
 				if err != nil {
-					return nil, fmt.Errorf("field %q selector: %w", name, err)
+					return nil, nil, fmt.Errorf("%sfield %q selector: %w", prefix, name, err)
 				}
 				cf.Selector = sel
 			}
 			if spec.Remove != "" {
 				rsel, err := cascadia.ParseGroup(spec.Remove)
 				if err != nil {
-					return nil, fmt.Errorf("field %q remove selector: %w", name, err)
+					return nil, nil, fmt.Errorf("%sfield %q remove selector: %w", prefix, name, err)
 				}
 				cf.RemoveSelector = rsel
 			}
-		} else if raw.Search.ResponseType == "json" {
+		} else if responseType == "json" {
 			if strings.TrimSpace(spec.Path) == "" && strings.TrimSpace(spec.Default) == "" {
-				return nil, fmt.Errorf("field %q: json rule field requires path or default", name)
+				return nil, nil, fmt.Errorf("%sfield %q: json rule field requires path or default", prefix, name)
 			}
 		}
 		for _, fspec := range spec.Filters {
 			f, err := CompileFilter(fspec)
 			if err != nil {
-				return nil, fmt.Errorf("field %q: %w", name, err)
+				return nil, nil, fmt.Errorf("%sfield %q: %w", prefix, name, err)
 			}
 			cf.Filters = append(cf.Filters, f)
 		}
-		cr.Fields[name] = cf
+		compiled[name] = cf
+	}
+	return order, compiled, nil
+}
+
+func compileDetail(spec *DetailSpec, fallbackType string) (*CompiledDetail, error) {
+	if len(spec.Fields) == 0 {
+		return nil, errors.New("detail.fields is required when detail block is present")
+	}
+	if spec.MaxItems < 0 {
+		return nil, errors.New("detail.max_items must be non-negative")
+	}
+	maxItems := spec.MaxItems
+	if maxItems == 0 {
+		maxItems = defaultDetailMaxItems
+	}
+	rt := strings.ToLower(strings.TrimSpace(spec.ResponseType))
+	if rt == "" {
+		rt = fallbackType
+	}
+	if rt != "html" && rt != "json" {
+		return nil, fmt.Errorf("unsupported detail.response_type: %q", spec.ResponseType)
+	}
+	suffix := strings.TrimSpace(spec.URLSuffix)
+	if suffix != "" {
+		if err := validateRelativePath(suffix, "detail.url_suffix"); err != nil {
+			return nil, err
+		}
 	}
 
-	return cr, nil
+	order, fields, err := compileFieldsMap(spec.Fields, rt, "detail.")
+	if err != nil {
+		return nil, err
+	}
+	return &CompiledDetail{
+		ResponseType: rt,
+		URLSuffix:    suffix,
+		MaxItems:     maxItems,
+		FieldOrder:   order,
+		Fields:       fields,
+	}, nil
 }
