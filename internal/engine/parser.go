@@ -156,8 +156,16 @@ func isSepTag(tag string) bool {
 
 // ---------------- JSON API Parser ----------------
 
+func skipUTF8BOM(r io.Reader) *bufio.Reader {
+	br := bufio.NewReader(r)
+	if bom, err := br.Peek(3); err == nil && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+	return br
+}
+
 func parseJSON(r io.Reader, rule *CompiledRule, fctx FilterContext) ([]Item, []string, error) {
-	dec := json.NewDecoder(r)
+	dec := json.NewDecoder(skipUTF8BOM(r))
 	dec.UseNumber()
 
 	var root any
@@ -458,11 +466,7 @@ func StreamSearchFeed(r io.Reader, sourceID string, q SearchQuery, scanCap int) 
 // StreamSearchFeedWithWarnings streams and filters static JSON feeds while collecting non-fatal schema warnings
 // (such as nested objects/arrays encountered in scalar/list fields).
 func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, scanCap int) ([]Item, []string, error) {
-	br := bufio.NewReader(r)
-	if bom, err := br.Peek(3); err == nil && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
-		_, _ = br.Discard(3)
-	}
-	dec := json.NewDecoder(br)
+	dec := json.NewDecoder(skipUTF8BOM(r))
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, nil, fmt.Errorf("read feed root: %w", err)
@@ -568,17 +572,25 @@ func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, s
 	}
 
 	if delim == '[' {
+		capped := false
 		for dec.More() {
 			if err := decodeFeedItem(); err != nil {
 				if errors.Is(err, errScanCapReached) {
+					capped = true
 					break
 				}
+				return nil, nil, err
+			}
+		}
+		if !capped {
+			if err := verifyJSONStreamEnd(dec, ']'); err != nil {
 				return nil, nil, err
 			}
 		}
 		return results, buildNestedFieldWarnings(ignoredFields, "item"), nil
 	}
 
+	capped := false
 objLoop:
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -598,6 +610,7 @@ objLoop:
 		case "items", "downloads":
 			if err := streamArray(dec, decodeFeedItem); err != nil {
 				if errors.Is(err, errScanCapReached) {
+					capped = true
 					break objLoop
 				}
 				return nil, nil, err
@@ -609,6 +622,11 @@ objLoop:
 			}
 		}
 	}
+	if !capped {
+		if err := verifyJSONStreamEnd(dec, '}'); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	if sourceID == "" && feedName != "" {
 		for i := range results {
@@ -616,6 +634,26 @@ objLoop:
 		}
 	}
 	return results, buildNestedFieldWarnings(ignoredFields, "item"), nil
+}
+
+func verifyJSONStreamEnd(dec *json.Decoder, closeDelim json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("feed payload is truncated JSON (unclosed container)")
+		}
+		return fmt.Errorf("feed payload is corrupt or truncated JSON: %w", err)
+	}
+	if d, ok := tok.(json.Delim); !ok || d != closeDelim {
+		return fmt.Errorf("feed payload expected closing %q, got %v", closeDelim, tok)
+	}
+	if extra, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("feed payload has trailing corrupt data: %w", err)
+		}
+		return fmt.Errorf("feed payload contains unexpected trailing JSON token %v", extra)
+	}
+	return nil
 }
 
 func streamArray(dec *json.Decoder, onElem func() error) error {
@@ -632,6 +670,9 @@ func streamArray(dec *json.Decoder, onElem func() error) error {
 		}
 	}
 	_, err = dec.Token()
+	if errors.Is(err, io.EOF) {
+		return errors.New("feed payload is truncated JSON (unclosed container)")
+	}
 	return err
 }
 

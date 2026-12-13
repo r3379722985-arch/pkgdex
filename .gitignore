@@ -1,5 +1,5 @@
-pkgdex
-pkgdex.exe
+/pkgdex
+/pkgdex.exe
 *.exe
 *.test
 *.out

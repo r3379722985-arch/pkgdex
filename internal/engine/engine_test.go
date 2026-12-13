@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -221,13 +223,22 @@ func TestScopedEnvHeaderAndCrossHostRedirectStrip(t *testing.T) {
 		t.Fatalf("expected sensitive header stripped on HTTPS->HTTP downgrade")
 	}
 
-	sameOriginReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org/v2/search", nil)
+	sameOriginReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org:443/v2/search", nil)
 	sameOriginReq.Header.Set("Authorization", "Bearer tok-a")
 	if err := eng.Client.CheckRedirect(sameOriginReq, []*http.Request{origHTTPS}); err != nil {
 		t.Fatalf("same-origin redirect unexpected err: %v", err)
 	}
 	if sameOriginReq.Header.Get("Authorization") != "Bearer tok-a" {
-		t.Fatalf("expected sensitive header preserved on same-host HTTPS redirect")
+		t.Fatalf("expected sensitive header preserved on same-host equivalent-port HTTPS redirect")
+	}
+
+	crossPortReq, _ := http.NewRequestWithContext(baseCtx, http.MethodGet, "https://api.example.org:9443/search", nil)
+	crossPortReq.Header.Set("Authorization", "Bearer tok-a")
+	if err := eng.Client.CheckRedirect(crossPortReq, []*http.Request{origHTTPS}); err != nil {
+		t.Fatalf("cross-port redirect unexpected err: %v", err)
+	}
+	if crossPortReq.Header.Get("Authorization") != "" {
+		t.Fatalf("expected sensitive header stripped on cross-port redirect")
 	}
 }
 
@@ -534,6 +545,46 @@ func TestStreamAndRemoteFeedUTF8BOM(t *testing.T) {
 	got, warn, err := eng.SearchFeed(context.Background(), FeedSource{ID: "bom-remote", URL: srv.URL, CacheTTL: "0s"}, t.TempDir(), SearchQuery{Query: "gamma"}, 10)
 	if err != nil || warn != "" || len(got) != 1 || got[0].Title != "Gamma v1.2" {
 		t.Fatalf("remote BOM feed failed: items=%+v warn=%q err=%v", got, warn, err)
+	}
+
+	// UTF-8 BOM in feeds.json and live JSON API response
+	feedsPath := filepath.Join(t.TempDir(), "feeds.json")
+	if err := os.WriteFile(feedsPath, []byte(bom+`[{"id":"bom-cfg","url":"https://example.org/feed.json"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feeds, err := LoadFeedsFile(feedsPath, true)
+	if err != nil || len(feeds) != 1 || feeds[0].ID != "bom-cfg" {
+		t.Fatalf("LoadFeedsFile with BOM failed: feeds=%+v err=%v", feeds, err)
+	}
+
+	bomRule, err := CompileRule(Rule{
+		Schema: 1,
+		ID:     "bom-json",
+		Links:  []string{"https://api.example.org"},
+		Search: SearchSpec{Method: "GET", Path: "/q", ResponseType: "json"},
+		Rows:   RowSpec{Path: "items"},
+		Fields: map[string]FieldSpec{"title": {Path: "name"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := url.Parse("https://api.example.org/q")
+	bomItems, err := ParseResponse(strings.NewReader(bom+`{"items":[{"name":"BOMItem"}]}`), base, bomRule)
+	if err != nil || len(bomItems) != 1 || bomItems[0].Title != "BOMItem" {
+		t.Fatalf("ParseResponse with UTF-8 BOM failed: items=%+v err=%v", bomItems, err)
+	}
+
+	// Truncated or concatenated local JSON feeds must be rejected by StreamSearchFeedWithWarnings
+	for _, bad := range []string{
+		`[{"title":"Alpha"}`,
+		`{"items":[{"title":"Alpha"}]`,
+		`{"items":[{"title":"Alpha"}`,
+		`[{"title":"Alpha"}][{"title":"Beta"}]`,
+		`{"items":[{"title":"Alpha"}]}{"extra":1}`,
+	} {
+		if _, _, err := StreamSearchFeedWithWarnings(strings.NewReader(bad), "local", SearchQuery{Query: "alpha"}, 10); err == nil {
+			t.Fatalf("expected truncated/concatenated feed rejected: %s", bad)
+		}
 	}
 }
 

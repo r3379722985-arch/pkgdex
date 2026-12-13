@@ -162,11 +162,12 @@ func NewEngineWithOptions(opts Options) *Engine {
 				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 					return fmt.Errorf("blocked redirect to scheme %q", req.URL.Scheme)
 				}
-				// Strip rule env-expanded headers on cross-host redirects or HTTPS->HTTP downgrades.
+				// Strip rule env-expanded headers on cross-host/cross-port redirects or HTTPS->HTTP downgrades.
 				if len(via) > 0 {
-					crossHost := !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname())
+					crossOrigin := !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) ||
+						effectivePort(req.URL) != effectivePort(via[0].URL)
 					downgrade := strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")
-					if crossHost || downgrade {
+					if crossOrigin || downgrade {
 						if hdrs, ok := req.Context().Value(sensitiveHeadersCtxKey{}).([]string); ok {
 							for _, h := range hdrs {
 								req.Header.Del(h)
@@ -181,6 +182,19 @@ func NewEngineWithOptions(opts Options) *Engine {
 		scopedEnv:    scoped,
 		initWarnings: initWarns,
 	}
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
 }
 
 func (e *Engine) Close() {

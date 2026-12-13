@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,6 +39,7 @@ func LoadFeedsFile(path string, mustExist bool) ([]FeedSource, error) {
 		}
 		return nil, err
 	}
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	var feeds []FeedSource
 	if err := json.Unmarshal(b, &feeds); err != nil {
 		return nil, fmt.Errorf("decode feeds %s: %w", path, err)
@@ -173,6 +175,12 @@ func (e *Engine) syncRemoteFeed(ctx context.Context, feedURL, dataPath, metaPath
 
 	if resp.StatusCode == http.StatusNotModified {
 		meta.URL = feedURL
+		if etag := resp.Header.Get("ETag"); etag != "" {
+			meta.ETag = etag
+		}
+		if lm := resp.Header.Get("Last-Modified"); lm != "" {
+			meta.LastModified = lm
+		}
 		meta.FetchedAt = time.Now().UTC()
 		metaBytes, _ := json.MarshalIndent(meta, "", "  ")
 		_ = writeFileAtomic(metaPath, metaBytes)

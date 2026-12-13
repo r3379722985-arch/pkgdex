@@ -29,6 +29,7 @@ jobs:
         shell: bash
         run: |
           test -f go.sum || { echo "go.sum is missing"; exit 1; }
+          go mod download
           go mod verify
           go mod tidy
           git diff --ignore-cr-at-eol --exit-code go.mod go.sum

@@ -1,9 +1,10 @@
 # Changelog
 
 ## v1.0.8
-- Bundled tidy `go.sum` in the release package for reproducible offline builds, and updated CI (`go mod verify` + tidy diff gate) and `build.bat` so builds work directly without network `go mod tidy`.
+- Bundled tidy `go.sum` in the release package for reproducible offline builds, and updated CI (`go mod download` + `go mod verify` + tidy diff gate) and `build.bat` so builds work directly without network `go mod tidy`.
 - Emitted explicit non-fatal warnings (instead of silently emptying fields) when nested JSON objects/arrays are encountered in feed `flexString`/`flexStrings` fields (`StreamSearchFeedWithWarnings`, `SearchFeedWithWarnings`) or live JSON rule fields (`ParseResponseWithWarnings`, `ExecuteDebug`).
-- Expanded unit test coverage for UTF-8 BOM feed scanning (object root, array root, and remote sync), nested JSON object warnings (engine & CLI), cross-host/HTTPS-downgrade redirect header stripping, and `parseFlexibleFlags` edge cases.
+- Hardened `StreamSearchFeedWithWarnings` to reject truncated or concatenated local JSON feeds (verifying closing delimiters and EOF when not stopped early by `scanCap`), stripped env-expanded headers on cross-port redirects, refreshed validators on HTTP 304, and handled UTF-8 BOM in `feeds.json` and live JSON rules.
+- Expanded unit test coverage for UTF-8 BOM feeds/rules, local feed truncation/concatenation, nested JSON object warnings (engine & CLI), cross-host/cross-port/HTTPS-downgrade redirect header stripping, and `parseFlexibleFlags` edge cases.
 
 ## v1.0.7
 - Fixed `validateJSONStream` regression: tracked container nesting depth so truncated JSON (`io.EOF` with `depth > 0`) and concatenated multi-root JSON documents are rejected before replacing cached feeds.

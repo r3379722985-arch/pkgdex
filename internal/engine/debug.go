@@ -125,7 +125,7 @@ func traceHTML(body []byte, rule *CompiledRule, fctx FilterContext, maxRows int,
 }
 
 func traceJSON(body []byte, rule *CompiledRule, fctx FilterContext, maxRows int, report *DebugReport) error {
-	dec := json.NewDecoder(bytes.NewReader(body))
+	dec := json.NewDecoder(skipUTF8BOM(bytes.NewReader(body)))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
