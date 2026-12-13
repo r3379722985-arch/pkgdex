@@ -20,14 +20,29 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK
+      - name: Configure preinstalled Android SDK
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+      - name: Ensure Android NDK
+        run: |
+          SDK="$ANDROID_SDK_ROOT"
+          NDK_DIR="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            SDKMGR="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+            [ -n "$SDKMGR" ] || { echo "no sdkmanager and no NDK"; exit 1; }
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" --install "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$SDK/ndk/27.2.12479018"
+          fi
+          if [ ! -d "$SDK/platforms/android-35" ]; then
+            SDKMGR="${SDKMGR:-$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)}"
+            "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "using NDK: $NDK_DIR"
 
       - name: Build pkgdex.aar via gomobile
         run: |
