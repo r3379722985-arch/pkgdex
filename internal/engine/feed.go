@@ -217,7 +217,7 @@ func (e *Engine) SearchFeedWithWarnings(ctx context.Context, src FeedSource, cac
 			return nil, nil, err
 		}
 		defer f.Close()
-		items, parseWarns, err := StreamSearchFeedWithWarnings(f, sourceID, q, scanCap)
+		items, parseWarns, err := streamSearchAnyFeed(f, sourceID, q, scanCap)
 		return items, parseWarns, err
 	}
 
@@ -252,7 +252,7 @@ func (e *Engine) SearchFeedWithWarnings(ctx context.Context, src FeedSource, cac
 	}
 	defer f.Close()
 
-	items, parseWarns, parseErr := StreamSearchFeedWithWarnings(f, sourceID, q, scanCap)
+	items, parseWarns, parseErr := streamSearchAnyFeed(f, sourceID, q, scanCap)
 	if parseErr != nil {
 		return nil, nil, parseErr
 	}
@@ -418,8 +418,34 @@ func writeFeedAtomic(target string, r io.Reader, limit int64) error {
 		if n > copyLimit {
 			return fmt.Errorf("feed exceeds %d bytes limit", copyLimit)
 		}
-		return validateJSONStream(tmp, n)
+		return validateFeedPayload(tmp, n)
 	})
+}
+
+func validateFeedPayload(f *os.File, size int64) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	var head [64]byte
+	n, _ := f.Read(head[:])
+	if isXMLPrefix(head[:n]) {
+		return validateXMLStream(f, size)
+	}
+	return validateJSONStream(f, size)
+}
+
+func streamSearchAnyFeed(r io.Reader, sourceID string, q SearchQuery, scanCap int) ([]Item, []string, error) {
+	br, closeFn, err := openDecodedJSONReader(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer closeFn()
+
+	if head, err := br.Peek(64); (err == nil || errors.Is(err, io.EOF)) && isXMLPrefix(head) {
+		items, xerr := StreamSearchXMLFeed(br, sourceID, q, scanCap)
+		return items, nil, xerr
+	}
+	return streamSearchDecodedJSON(br, sourceID, q, scanCap)
 }
 
 // validateJSONStream validates a single complete JSON object or array in O(1) memory before replacing a cached feed.
@@ -474,4 +500,21 @@ func validateJSONStream(f *os.File, size int64) error {
 		return fmt.Errorf("feed payload contains unexpected trailing JSON token %v", extra)
 	}
 	return nil
+}
+
+// SaveFeedsFile atomically persists feeds.json.
+func SaveFeedsFile(path string, feeds []FeedSource) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	if feeds == nil {
+		feeds = []FeedSource{}
+	}
+	b, err := json.MarshalIndent(feeds, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(b, '\n'))
 }

@@ -60,3 +60,9 @@ detail:
     uris:
       path: "assets.*.browser_download_url"
       optional: true
+    sha256:
+      path: "assets.*.digest"
+      optional: true
+      filters:
+        - name: trim_prefix
+          args: ["sha256:"]

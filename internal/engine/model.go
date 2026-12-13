@@ -3,7 +3,7 @@ package engine
 import "time"
 
 // Version is injected at build time via -ldflags "-X pkgdex/internal/engine.Version=..."
-var Version = "1.1.3"
+var Version = "2.0.3"
 
 func UserAgent() string {
 	return "pkgdex/" + Version

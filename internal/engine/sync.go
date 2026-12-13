@@ -223,3 +223,37 @@ func sanitizeRuleFilename(raw string) string {
 	}
 	return cleaned
 }
+
+// SaveRuleContent validates raw YAML rule content, checks for duplicate rule IDs in rulesDir,
+// and atomically writes the file, returning the normalized filename and compiled rule.
+func SaveRuleContent(rulesDir, filename string, data []byte) (string, *CompiledRule, error) {
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		return "", nil, err
+	}
+	cr, err := LoadRule(bytes.NewReader(data))
+	if err != nil {
+		return "", nil, err
+	}
+	safeName := sanitizeRuleFilename(filename)
+	if safeName == "" {
+		safeName = sanitizeRuleFilename(cr.Raw.ID)
+		if safeName == "" {
+			safeName = "rule"
+		}
+	}
+	safeName = ensureYAMLExt(safeName)
+
+	idToFile, fileToID := indexExistingRuleIDs(rulesDir)
+	if prev, ok := idToFile[cr.Raw.ID]; ok && !strings.EqualFold(prev, safeName) {
+		return "", nil, fmt.Errorf("duplicate rule id %q already defined in %s", cr.Raw.ID, prev)
+	}
+	if owner := fileToID[strings.ToLower(safeName)]; owner != "" && owner != cr.Raw.ID {
+		return "", nil, fmt.Errorf("target filename %q already belongs to rule %q", safeName, owner)
+	}
+
+	target := filepath.Join(rulesDir, safeName)
+	if err := writeFileAtomic(target, data); err != nil {
+		return "", nil, err
+	}
+	return safeName, cr, nil
+}

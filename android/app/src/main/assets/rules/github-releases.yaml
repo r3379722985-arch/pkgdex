@@ -1,0 +1,68 @@
+schema: 1
+id: github-releases
+name: GitHub Latest Releases
+links:
+  - https://api.github.com
+
+rate_limit:
+  delay: 500ms
+  timeout: 10s
+  max_retries: 2
+
+headers:
+  Accept: "application/vnd.github+json"
+  Authorization: "Bearer ${PKGDEX_GITHUB_RELEASES_TOKEN}"
+
+search:
+  method: GET
+  path: /search/repositories
+  params:
+    q: "{{.Query}}"
+    sort: "stars"
+    per_page: "10"
+  response_type: json
+
+rows:
+  path: "items"
+  limit: 10
+
+fields:
+  title:
+    path: "full_name"
+  description:
+    path: "description"
+    optional: true
+    filters:
+      - name: html_unescape
+      - name: trim
+  page_url:
+    path: "html_url"
+  detail_url:
+    path: "url"
+  score:
+    path: "stargazers_count"
+    optional: true
+
+detail:
+  response_type: json
+  url_suffix: "/releases/latest"
+  max_items: 5
+  fields:
+    version:
+      path: "tag_name"
+      optional: true
+      filters:
+        - name: trim_prefix
+          args: ["v"]
+    date:
+      path: "published_at"
+      optional: true
+    uris:
+      path: "assets.*.browser_download_url"
+      optional: true
+    sha256:
+      path: "assets.*.digest"
+      optional: true
+      filters:
+        - name: trim_prefix
+          args: ["sha256:"]

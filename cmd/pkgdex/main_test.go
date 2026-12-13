@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -21,7 +23,7 @@ func TestCLIVersionHelpValidateAndAllowEnvFormat(t *testing.T) {
 	}
 
 	// Top-level and subcommand -h must all exit 0
-	for _, cmd := range [][]string{{"-h"}, {"search", "-h"}, {"get", "-h"}, {"sync", "-h"}, {"mcp", "-h"}, {"debug", "-h"}, {"validate", "-h"}} {
+	for _, cmd := range [][]string{{"-h"}, {"ui", "-h"}, {"serve", "-h"}, {"search", "-h"}, {"watch", "-h"}, {"get", "-h"}, {"sync", "-h"}, {"mcp", "-h"}, {"debug", "-h"}, {"validate", "-h"}, {"doctor", "-h"}} {
 		out.Reset()
 		errBuf.Reset()
 		if code := run(cmd, &out, &errBuf); code != 0 {
@@ -174,5 +176,96 @@ fields:
 	errBuf.Reset()
 	if code := run([]string{"search", "-rules", emptyDir, "-allow-private", "-fail-on-empty", "nothing"}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected 0-row HTML with -fail-on-empty -> 1, got %d", code)
+	}
+}
+
+func TestCLIWatchSubcommands(t *testing.T) {
+	tmp := t.TempDir()
+	watchFile := filepath.Join(tmp, "watchlist.json")
+	feedData := filepath.Join(tmp, "feed.json")
+	_ = os.WriteFile(feedData, []byte(`{"items":[{"title":"Via","version":"6.2.0","platform":["android"],"uris":["https://example.org/via.apk"]}]}`), 0o644)
+	feedsFile := filepath.Join(tmp, "feeds.json")
+	_ = os.WriteFile(feedsFile, []byte(`[{"id":"local","url":`+fmt.Sprintf("%q", feedData)+`}]`), 0o644)
+
+	noRulesDir := filepath.Join(tmp, "norules")
+	if err := os.MkdirAll(noRulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"watch", "add", "-watchlist", watchFile, "-version", "6.0.0", "-os", "android", "Via"}, &out, &errBuf); code != 0 {
+		t.Fatalf("watch add failed: code=%d err=%q", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	// Explicit nonexistent -rules directory must fail cleanly
+	if code := run([]string{"watch", "check", "-watchlist", watchFile, "-rules", filepath.Join(tmp, "does-not-exist"), "-feeds", feedsFile}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected watch check with nonexistent explicit -rules to return 1, got %d", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"watch", "check", "-watchlist", watchFile, "-rules", noRulesDir, "-feeds", feedsFile, "-json"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "update_available") {
+		t.Fatalf("watch check failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"watch", "mark", "-watchlist", watchFile, "via"}, &out, &errBuf); code != 0 {
+		t.Fatalf("watch mark failed: code=%d err=%q", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"watch", "rm", "-watchlist", watchFile, "via"}, &out, &errBuf); code != 0 {
+		t.Fatalf("watch rm failed: code=%d err=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIDoctorCommand(t *testing.T) {
+	tmp := t.TempDir()
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"doctor",
+		"-rules", filepath.Join(tmp, "rules"),
+		"-feeds", filepath.Join(tmp, "feeds.json"),
+		"-watchlist", filepath.Join(tmp, "watchlist.json"),
+		"-cache", filepath.Join(tmp, "cache"),
+	}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "[OK]") {
+		t.Fatalf("doctor failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestCLIGetChecksumURLWithDirectoryAndQuery(t *testing.T) {
+	payload := []byte("cli-get-checksum-dir-query-payload")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/app-v2.zip":
+			_, _ = w.Write(payload)
+		case "/releases/SHA256SUMS":
+			_, _ = w.Write([]byte(wantSHA + "  app-v2.zip\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	outDir := filepath.Join(t.TempDir(), "downloads")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"get", "-allow-private",
+		"-o", outDir,
+		"-checksum-url", srv.URL + "/releases/SHA256SUMS",
+		srv.URL + "/releases/app-v2.zip?dl=1",
+	}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), wantSHA) {
+		t.Fatalf("pkgdex get with dir -o & query URL failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "app-v2.zip")); err != nil {
+		t.Fatalf("expected downloaded file in outDir: %v", err)
 	}
 }

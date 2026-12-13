@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -137,4 +138,64 @@ func (cb *CircuitBreaker) SaveAt(now time.Time) error {
 		return err
 	}
 	return nil
+}
+
+// BreakerStatus describes the current health state of a tracked source.
+type BreakerStatus struct {
+	SourceID     string     `json:"source_id"`
+	Failures     int        `json:"failures"`
+	Open         bool       `json:"open"`
+	OpenUntil    *time.Time `json:"open_until,omitempty"`
+	RemainingSec int64      `json:"remaining_sec,omitempty"`
+}
+
+// Snapshot returns a deterministic health overview of all sources currently tracked by the breaker.
+func (cb *CircuitBreaker) Snapshot(now time.Time) []BreakerStatus {
+	if cb == nil {
+		return nil
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	out := make([]BreakerStatus, 0, len(cb.entries))
+	for id, e := range cb.entries {
+		st := BreakerStatus{
+			SourceID: id,
+			Failures: e.Failures,
+		}
+		if !e.OpenUntil.IsZero() && now.Before(e.OpenUntil) {
+			st.Open = true
+			t := e.OpenUntil.UTC()
+			st.OpenUntil = &t
+			st.RemainingSec = int64(e.OpenUntil.Sub(now).Seconds())
+			if st.RemainingSec < 1 {
+				st.RemainingSec = 1
+			}
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].SourceID < out[j].SourceID
+	})
+	return out
+}
+
+// Reset clears circuit state for sourceID, or all sources when sourceID is empty.
+func (cb *CircuitBreaker) Reset(sourceID string) {
+	if cb == nil {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if sourceID == "" {
+		if len(cb.entries) > 0 {
+			cb.entries = make(map[string]breakerEntry)
+			cb.dirty = true
+		}
+		return
+	}
+	if _, ok := cb.entries[sourceID]; ok {
+		delete(cb.entries, sourceID)
+		cb.dirty = true
+	}
 }

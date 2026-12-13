@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.0.3
+- **Critical Security Fix (Web UI Auth)**: Fixed `requireToken` middleware in `internal/ui/server.go` so all `/api/*` endpoints actually enforce session token validation (`403 Forbidden` when missing/invalid), restricting `?token=` query auth strictly to `GET /api/events` (SSE) while requiring `X-Pkgdex-Token` header on all other endpoints.
+- **Security Hardening**: Restricted Web UI `/api/sources/feed` and `/api/backup` feed URLs to `http://`/`https://` (preventing local filesystem probing), validated `http://`/`https://` schemes on RSS `<link>` values in `buildRSSItem`, and guarded all rendered `href` links in the Web UI (`app.js`) to `http://`/`https://`/`magnet:`.
+- **Downloader & Multi-Asset Checksum Fixes**: Exported `ResolveDownloadOutPath`/`InferDownloadFilename` and added single-fetch `ResolveChecksum` with filename fallback so `pkgdex get -checksum-url` works with directory `-o`, URL query strings, and custom filenames, and Web UI concurrent duplicate downloads (`same-2.bin`) resolve checksums using their original/URL filename; stopped `enrichItem` from assigning a single asset digest as item-wide `Item.SHA256` when multi-asset releases (e.g. `github-releases.yaml`) return multiple distinct digests, and removed erroneous download buttons from `page_url` links in the Detail Drawer.
+- **Concurrency, Resilience & XML Validation**: Locked `stateMu` in `handleBreakerReset`, merged `handleWatchlistCheck` results into the latest watchlist to avoid clobbering concurrent edits, allowed Web UI search/info/watchlist to skip broken YAML rules (surfacing them in `report.Errors`) instead of failing with HTTP 500, and hardened RSS/Atom XML streaming (`validateXMLStream` & `StreamSearchXMLFeed`) to reject multiple roots, unsupported roots, and truncated local XML feeds with `xml.HTMLEntity` enabled.
+- **Tests, CI & Android**: Fixed `TestUIServerSecurityRuleEditorWatchlistBackupAndDownloads` (invalid JSON literals) and `TestCLIWatchSubcommands` (missing empty `norules` dir), expanded security/checksum/XML/multi-asset test coverage, aligned `.github/workflows/release.yml` module verification (`go mod download` + `verify` + `tidy` diff check), and updated Android feed dialog hints for RSS/Atom.
+
+## v2.0.2
+- Fixed two compilation issues from v2.0.1 (`ResolveChecksumFromURL` now uses `doFetchBody`; `SaveRuleContent` now uses `indexExistingRuleIDs` and also prevents overwriting another rule's filename with a different ID).
+- Hardened UI & shutdown: `resolveRuleInDir` enforces `.yaml`/`.yml` regular files; `DownloadManager.Shutdown()` closes SSE streams cleanly for instant `Ctrl+C` exit; Download Center supports `checksum_url` auto-resolution and per-asset download buttons in the Detail Drawer.
+- Added `pkgdex doctor` self-diagnostic subcommand.
+- Android & Release polish: bundled `github-releases.yaml` into Android assets, added `Mobile.SyncRules` / `Mobile.ResetBreaker` with in-app UI, and named release APKs `pkgdex-<ver>-android-arm64.apk`.
+
+## v2.0.1
+- **RFC 9110 Parallel Download Hardening & Checksum Auto-Resolution**: Added `If-Range` and strong `ETag` consistency verification across concurrent Range chunks, skipped wasteful same-URL fallback on SHA-256 mismatch, and added `ResolveChecksumFromURL` / `pkgdex get -checksum-url` (GNU `sha256sum`, BSD `SHA256`, and single-hash `.sha256` manifests) plus GitHub Releases native `assets.*.digest` support.
+- **Live YAML Rule Editor & Config Backup/Restore**: Added in-browser YAML Rule Editor (`GET/PUT/DELETE /api/rules/content` with pre-save compilation & duplicate-ID guard), broken-rule visibility in UI, JSON config Backup/Restore (`/api/backup`), Watchlist CSV export, and Windows `pkgdex-ui.bat` launcher.
+- **Security & Concurrency Hardening**: Protected ALL `/api/*` routes (including GET and SSE `?token=`) with `X-Pkgdex-Token` + CSP header, eliminated concurrent download filename collisions via atomic path reservation, hardened XML stream validation with tag-depth tracking & `xml.HTMLEntity`, enriched bare-version Atom release titles (e.g. GitHub `releases.atom`), and removed double reader wrapping in feed streaming.
+- **MCP 2026-07-28 Spec Compliance**: Added tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `additionalProperties: false` on `check_updates`, and JSON-RPC `-32602` protocol error for unknown tools.
+
+## v2.0.0
+- **Embedded Liquid Glass Desktop Web UI (`pkgdex ui` / `pkgdex serve`)**: Zero-dependency `//go:embed` SPA featuring 5 workspaces (Discover + detail drawer, Watchlist update tracker, Real-Time SSE Multi-Part Download Center, Visual Rule Workshop, and Source Health / Circuit Breaker panel) with per-session CSRF token protection and sandboxed debug paths.
+- **Release Watchlist (`pkgdex watch` & MCP `check_updates`)**: Persistent `watchlist.json` tracking across all configured rules and feeds with semantic version comparison and one-click mark/download.
+- **Multi-Part Concurrent Downloader (`DownloadWithOptions` / `pkgdex get -j 4`)**: Parallel HTTP `Range` chunking (`WriteAt`) with `Accept-Ranges` probing, `Content-Range` verification, SHA-256 verification, and transparent single-stream resume/mirror failover.
+- **Native RSS 2.0 & Atom 1.0 Feeds**: Pure stdlib `encoding/xml` streaming parser integrated into `FeedSource` with TTL/ETag caching and XML stream validation.
+- **Source Health & Release Automation**: Added `CircuitBreaker.Snapshot()` / `Reset()` and `.github/workflows/release.yml` for automated multi-OS binary + Android APK + `SHA256SUMS.txt` GitHub Releases.
+
 ## v1.1.3
 - Fixed `CircuitBreaker.Save()` regression (`TestCircuitBreakerAndSyncRules` failure): added deterministic `SaveAt(now)` (preserving `Save()` compatibility) and restored `dirty` flag on write errors.
 - Security: sandboxed MCP `validate_rules` and `debug_rule` file/directory arguments within `-rules` (blocking `..` and symlink traversal) and capped MCP `limit` (200) and `rows` (20).

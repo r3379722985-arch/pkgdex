@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="pkgdex-token" content="__PKGDEX_TOKEN__" />
+  <title>pkgdex · 跨源软件与发行版中枢</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+    <div class="stars"></div>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar glass">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L21 7v10l-9 5-9-5V7l9-5z"/>
+            <path d="M12 12l9-5M12 12v10M12 12L3 7"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">pkgdex</div>
+          <div class="brand-ver">v__PKGDEX_VERSION__</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-tab="discover">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <span>发现检索</span>
+        </button>
+        <button class="nav-item" data-tab="watchlist">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 17l-6.5 4 2-7.5L2 9h7z"/></svg>
+          <span>版本追更</span>
+          <span class="nav-badge hidden" id="badgeUpdates">0</span>
+        </button>
+        <button class="nav-item" data-tab="downloads">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
+          <span>下载中心</span>
+          <span class="nav-badge hidden" id="badgeDownloads">0</span>
+        </button>
+        <button class="nav-item" data-tab="workshop">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-6 6a1.5 1.5 0 0 0 2.1 2.1l6-6a4 4 0 0 0 5.4-5.4l-2 2-2.1-2.1 2-2z"/></svg>
+          <span>规则工坊</span>
+        </button>
+        <button class="nav-item" data-tab="sources">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+          <span>信源健康</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="stat-pill"><span class="dot dot-ok"></span><span id="statSummary">正在初始化...</span></div>
+        <div class="shortcut-hint">快捷键: <kbd>/</kbd> 检索 · <kbd>Esc</kbd> 关闭</div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <!-- 1. Discover -->
+      <section class="panel active" id="tab-discover">
+        <header class="panel-header">
+          <div>
+            <h1>跨源软件与发行版检索</h1>
+            <p class="subtitle">聚合 YAML 抓取规则、F-Droid v2、Hydra JSON 与 RSS/Atom 发布流</p>
+          </div>
+        </header>
+
+        <form class="search-card glass" id="searchForm">
+          <div class="search-row">
+            <input type="text" id="searchInput" class="input-hero" placeholder="输入软件名或仓库（如 ripgrep、via、7-zip）..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary" id="btnSearch">检索</button>
+          </div>
+          <div class="search-toolbar">
+            <div class="chip-group" id="platformChips">
+              <button type="button" class="chip active" data-os="">全部平台</button>
+              <button type="button" class="chip" data-os="windows">Windows</button>
+              <button type="button" class="chip" data-os="android">Android</button>
+              <button type="button" class="chip" data-os="linux">Linux</button>
+              <button type="button" class="chip" data-os="macos">macOS</button>
+            </div>
+            <div class="toggle-group">
+              <label class="toggle"><input type="checkbox" id="chkAlive" /><span>死链验活</span></label>
+              <label class="toggle"><input type="checkbox" id="chkNoBreaker" /><span>忽略熔断</span></label>
+            </div>
+          </div>
+        </form>
+
+        <div class="meta-bar hidden" id="searchMeta"></div>
+        <div class="notice-stack" id="searchNotices"></div>
+        <div class="results-grid" id="resultsGrid">
+          <div class="empty-state glass">
+            <div class="empty-title">准备就绪</div>
+            <div class="empty-desc">输入关键词即可跨源检索最新版本、直链下载与 SHA-256 校验值。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Watchlist -->
+      <section class="panel" id="tab-watchlist">
+        <header class="panel-header">
+          <div>
+            <h1>版本追更中枢</h1>
+            <p class="subtitle">跟踪关注软件的新版本发布，语义化比对并一键触发多线程下载</p>
+          </div>
+          <div class="row-actions"><button class="btn btn-ghost" id="btnExportCSV">导出 CSV</button><button class="btn btn-primary" id="btnCheckUpdates">检查全部更新</button></div>
+        </header>
+
+        <form class="inline-form glass" id="watchForm">
+          <input type="text" id="watchName" class="input" placeholder="显示名称（如 Ripgrep）" required />
+          <input type="text" id="watchQuery" class="input" placeholder="搜索词（留空同名称）" />
+          <input type="text" id="watchVer" class="input input-sm" placeholder="当前版本（如 14.0.0）" />
+          <select id="watchOS" class="input input-sm">
+            <option value="">全部平台</option>
+            <option value="windows">Windows</option>
+            <option value="android">Android</option>
+            <option value="linux">Linux</option>
+            <option value="macos">macOS</option>
+          </select>
+          <button type="submit" class="btn btn-accent">添加追更</button>
+        </form>
+
+        <div class="card-list" id="watchlistGrid"></div>
+      </section>
+
+      <!-- 3. Downloads -->
+      <section class="panel" id="tab-downloads">
+        <header class="panel-header">
+          <div>
+            <h1>多线程下载中心</h1>
+            <p class="subtitle">支持 HTTP Range 并发分片、镜像容灾与单趟流式 SHA-256 校验 · <code id="downloadDirLabel">./downloads</code></p>
+          </div>
+          <button class="btn btn-ghost" id="btnClearDownloads">清理已完成</button>
+        </header>
+
+        <form class="inline-form glass" id="manualDownloadForm">
+          <input type="url" id="dlUrl" class="input" placeholder="粘贴直链 URL（https://...）" required />
+          <input type="text" id="dlName" class="input input-sm" placeholder="文件名（可选）" />
+          <input type="text" id="dlSha" class="input" placeholder="期望 SHA-256 或 SHA256SUMS 链接（可选）" />
+          <select id="dlConns" class="input input-xs">
+            <option value="4" selected>4 线程</option>
+            <option value="8">8 线程</option>
+            <option value="1">单线程</option>
+          </select>
+          <button type="submit" class="btn btn-primary">开始下载</button>
+        </form>
+
+        <div class="card-list" id="downloadsList"></div>
+      </section>
+
+      <!-- 4. Workshop -->
+      <section class="panel" id="tab-workshop">
+        <header class="panel-header">
+          <div>
+            <h1>可视化规则工坊</h1>
+            <p class="subtitle">在线编辑、实时编译校验 YAML 规则，并逐级追踪抓取与过滤器流水线</p>
+          </div>
+          <div class="row-actions">
+            <button class="btn btn-ghost" id="btnNewRule">+ 新建模板</button>
+            <button class="btn btn-ghost" id="btnValidateAll">全量校验规则</button>
+          </div>
+        </header>
+
+        <div class="editor-card glass">
+          <div class="editor-toolbar">
+            <select id="debugRuleSelect" class="input"></select>
+            <input type="text" id="editorFileName" class="input input-sm" placeholder="文件名（如 my-rule.yaml）" />
+            <button type="button" class="btn btn-accent" id="btnSaveRule">校验并保存</button>
+            <button type="button" class="btn btn-danger" id="btnDeleteRule">删除</button>
+          </div>
+          <textarea id="ruleEditor" class="code-editor" spellcheck="false" placeholder="选择上方规则加载，或点击「新建模板」开始编写 YAML 规则..."></textarea>
+        </div>
+
+        <form class="inline-form glass" id="debugForm">
+          <input type="text" id="debugQuery" class="input" placeholder="测试搜索词（如 ripgrep）" value="ripgrep" required />
+          <select id="debugRows" class="input input-xs">
+            <option value="3" selected>3 行</option>
+            <option value="5">5 行</option>
+            <option value="10">10 行</option>
+          </select>
+          <button type="submit" class="btn btn-primary" id="btnRunDebug">运行实时追踪</button>
+        </form>
+
+        <div id="debugOutput" class="card-list"></div>
+      </section>
+
+      <!-- 5. Sources & Health -->
+      <section class="panel" id="tab-sources">
+        <header class="panel-header">
+          <div>
+            <h1>信源与健康度面板</h1>
+            <p class="subtitle">管理本地 YAML 规则、静态 JSON / F-Droid / RSS / Atom 订阅及熔断状态</p>
+          </div>
+          <div class="row-actions"><button class="btn btn-ghost" id="btnExportBackup">导出备份</button><button class="btn btn-ghost" id="btnImportBackup">导入备份</button><input type="file" id="backupFileInput" accept=".json" class="hidden" /><button class="btn btn-ghost" id="btnResetBreakers">重置全部熔断</button></div>
+        </header>
+
+        <div class="split-forms">
+          <form class="inline-form glass" id="addFeedForm">
+            <input type="text" id="feedName" class="input input-sm" placeholder="订阅名称" />
+            <input type="url" id="feedUrl" class="input" placeholder="JSON / .json.gz / RSS / Atom 订阅链接" required />
+            <button type="submit" class="btn btn-accent">添加订阅</button>
+          </form>
+          <form class="inline-form glass" id="syncRuleForm">
+            <input type="url" id="syncUrl" class="input" placeholder="在线 YAML 规则或 JSON 规则清单链接" required />
+            <button type="submit" class="btn btn-primary">在线同步规则</button>
+          </form>
+        </div>
+
+        <h2 class="section-title">熔断健康状态</h2>
+        <div class="card-list" id="breakerList"></div>
+
+        <h2 class="section-title">已加载 YAML 规则</h2>
+        <div class="card-list" id="rulesList"></div>
+
+        <h2 class="section-title">已配置静态与 RSS/Atom 订阅</h2>
+        <div class="card-list" id="feedsList"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer glass hidden" id="detailDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <h2 id="drawerTitle">详情</h2>
+      <button class="btn-icon" id="btnCloseDrawer" aria-label="关闭">✕</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-footer" id="drawerFooter"></div>
+  </aside>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

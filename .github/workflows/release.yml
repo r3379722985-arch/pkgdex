@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Verify go.mod and go.sum
+        shell: bash
+        run: |
+          test -f go.sum || { echo "go.sum is missing"; exit 1; }
+          go mod download
+          go mod verify
+          go mod tidy
+          git diff --ignore-cr-at-eol --exit-code go.mod go.sum
+      - run: go vet ./...
+      - run: go test -v ./...
+
+  build-binaries:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Build binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          EXT: ${{ matrix.ext }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="2.0.3"; fi
+          mkdir -p dist
+          OUT="dist/pkgdex-${VER}-${GOOS}-${GOARCH}${EXT}"
+          go build -trimpath -ldflags="-s -w -X pkgdex/internal/engine.Version=${VER}" -o "$OUT" ./cmd/pkgdex
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+
+  build-android:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Configure preinstalled Android SDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+      - name: Ensure Android NDK
+        run: |
+          SDK="$ANDROID_SDK_ROOT"
+          NDK_DIR="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            SDKMGR="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+            [ -n "$SDKMGR" ] || { echo "no sdkmanager and no NDK"; exit 1; }
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" --install "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$SDK/ndk/27.2.12479018"
+          fi
+          if [ ! -d "$SDK/platforms/android-35" ]; then
+            SDKMGR="${SDKMGR:-$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)}"
+            "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "using NDK: $NDK_DIR"
+      - name: Build pkgdex.aar
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="2.0.3"; fi
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+          go get golang.org/x/mobile/bind@latest
+          mkdir -p android/app/libs
+          gomobile bind -target=android/arm64 -androidapi 24 -ldflags="-s -w -X pkgdex/internal/engine.Version=${VER}" -o android/app/libs/pkgdex.aar ./mobile
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Assemble APK
+        working-directory: android
+        run: gradle assembleDebug
+      - name: Rename release APK
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="2.0.3"; fi
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist-apk/pkgdex-${VER}-android-arm64.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-apk
+          path: dist-apk/*.apk
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-binaries, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum pkgdex-* > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

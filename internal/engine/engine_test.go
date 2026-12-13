@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1031,5 +1032,307 @@ fields:
 	loadedRules, err := LoadRulesDir(rulesDir, true)
 	if err != nil || len(loadedRules) != 2 {
 		t.Fatalf("expected both existing-rule and other-rule preserved, got %d err=%v", len(loadedRules), err)
+	}
+}
+
+func TestParallelChunkedDownloadAndSHA256(t *testing.T) {
+	payload := bytes.Repeat([]byte("pkgdex-v2-parallel-chunk-payload-"), 12000)
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	var rangeHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			rangeHits.Add(1)
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			st, _ := strconv.Atoi(parts[0])
+			en, _ := strconv.Atoi(parts[1])
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", st, en, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[st : en+1])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	outFile := filepath.Join(t.TempDir(), "bundle.bin")
+	res, err := eng.DownloadWithOptions(context.Background(), []string{srv.URL + "/bundle.bin"}, outFile, DownloadOptions{
+		Connections:    4,
+		ExpectedSHA256: wantSHA,
+	})
+	if err != nil {
+		t.Fatalf("parallel download failed: %v", err)
+	}
+	if res.Chunks != 4 || rangeHits.Load() != 4 || res.SHA256 != wantSHA || res.Bytes != int64(len(payload)) {
+		t.Fatalf("unexpected parallel download result: res=%+v rangeHits=%d", res, rangeHits.Load())
+	}
+}
+
+func TestRSSAndAtomFeedsWithCache(t *testing.T) {
+	atomXML := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Ripgrep Releases</title>
+  <entry>
+    <title>ripgrep v14.2.0 Windows</title>
+    <link rel="alternate" href="https://example.org/releases/14.2.0"/>
+    <link rel="enclosure" href="https://example.org/dl/rg-14.2.0-win64.zip"/>
+    <updated>2026-12-10T08:00:00Z</updated>
+    <summary>&lt;p&gt;Faster regex engine&lt;/p&gt;</summary>
+  </entry>
+</feed>`
+
+	rssXML := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>FOSS Releases</title>
+    <item>
+      <title>7-Zip 24.09 Linux</title>
+      <link>https://example.org/7zip</link>
+      <pubDate>Thu, 10 Dec 2026 08:00:00 GMT</pubDate>
+      <enclosure url="https://example.org/7z2409-linux.tar.xz" length="1572864"/>
+      <description>Archive manager</description>
+    </item>
+  </channel>
+</rss>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Path == "/atom" {
+			_, _ = w.Write([]byte(atomXML))
+			return
+		}
+		_, _ = w.Write([]byte(rssXML))
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	atomItems, _, err := eng.SearchFeed(context.Background(), FeedSource{ID: "rg-atom", URL: srv.URL + "/atom"}, t.TempDir(), SearchQuery{Query: "ripgrep", Platform: "windows"}, 20)
+	if err != nil || len(atomItems) != 1 || len(atomItems[0].URIs) != 1 {
+		t.Fatalf("Atom feed search failed: items=%+v err=%v", atomItems, err)
+	}
+	rssItems, _, err := eng.SearchFeed(context.Background(), FeedSource{ID: "foss-rss", URL: srv.URL + "/rss"}, t.TempDir(), SearchQuery{Query: "7-zip", Platform: "linux"}, 20)
+	if err != nil || len(rssItems) != 1 || rssItems[0].SizeBytes != 1572864 {
+		t.Fatalf("RSS feed search failed: items=%+v err=%v", rssItems, err)
+	}
+}
+
+func TestWatchlistCheckAndBreakerSnapshotReset(t *testing.T) {
+	feedFile := filepath.Join(t.TempDir(), "catalog.json")
+	_ = os.WriteFile(feedFile, []byte(`{"items":[
+		{"title":"Ripgrep","version":"14.2.0","platform":["windows"],"uris":["https://dl.example/rg.zip"]},
+		{"title":"Curl","version":"8.10.0","platform":["windows"],"uris":["https://dl.example/curl.zip"]}
+	]}`), 0o644)
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	entries := []WatchEntry{
+		{ID: "ripgrep", Name: "Ripgrep", Query: "ripgrep", Platform: "windows", CurrentVersion: "14.1.0"},
+		{ID: "curl", Name: "Curl", Query: "curl", Platform: "windows", CurrentVersion: "8.10.0"},
+	}
+	checked := eng.CheckWatchlist(context.Background(), nil, []FeedSource{{ID: "local", URL: feedFile}}, t.TempDir(), entries, 2)
+	if len(checked) != 2 || checked[0].Status != WatchStatusUpdateAvailable || checked[1].Status != WatchStatusUpToDate {
+		t.Fatalf("unexpected watchlist check result: %+v", checked)
+	}
+
+	watchPath := filepath.Join(t.TempDir(), "watchlist.json")
+	if err := SaveWatchlist(watchPath, checked); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadWatchlist(watchPath)
+	if err != nil || len(reloaded) != 2 || reloaded[0].LatestVersion != "14.2.0" {
+		t.Fatalf("reload watchlist failed: %+v err=%v", reloaded, err)
+	}
+
+	cacheDir := t.TempDir()
+	now := time.Now()
+	cb := LoadCircuitBreaker(cacheDir)
+	cb.RecordFailure("src-a", now)
+	cb.RecordFailure("src-a", now)
+	cb.RecordFailure("src-a", now)
+	snap := cb.Snapshot(now)
+	if len(snap) != 1 || !snap[0].Open || snap[0].RemainingSec <= 0 {
+		t.Fatalf("expected open breaker snapshot, got %+v", snap)
+	}
+	cb.Reset("src-a")
+	if len(cb.Snapshot(now)) != 0 {
+		t.Fatalf("expected breaker cleared after Reset")
+	}
+}
+
+func TestParallelDownloadIfRangeETagAndChecksumManifest(t *testing.T) {
+	payload := bytes.Repeat([]byte("if-range-rfc9110-chunk-test-"), 12000)
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	// Verify GNU, BSD, and single-line checksum manifest parsing
+	gnu := []byte(wantSHA + "  app-v2.zip\n" + strings.Repeat("a", 64) + " *other.zip\n")
+	if got, err := ParseSHA256Manifest(gnu, "app-v2.zip"); err != nil || got != wantSHA {
+		t.Fatalf("GNU manifest parse failed: got=%q err=%v", got, err)
+	}
+	bsd := []byte("SHA256 (app-v2.zip) = " + wantSHA + "\n")
+	if got, err := ParseSHA256Manifest(bsd, "app-v2.zip"); err != nil || got != wantSHA {
+		t.Fatalf("BSD manifest parse failed: got=%q err=%v", got, err)
+	}
+	if got, err := ParseSHA256Manifest([]byte(wantSHA+"\n"), "anything.bin"); err != nil || got != wantSHA {
+		t.Fatalf("single-hash parse failed: got=%q err=%v", got, err)
+	}
+
+	// Verify If-Range header is transmitted on parallel chunks
+	var sawIfRange atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1-strong"`)
+		if r.Method == http.MethodHead {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("If-Range") == `"v1-strong"` {
+			sawIfRange.Add(1)
+		}
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			st, _ := strconv.Atoi(parts[0])
+			en, _ := strconv.Atoi(parts[1])
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", st, en, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[st : en+1])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	res, err := eng.DownloadWithOptions(context.Background(), []string{srv.URL + "/app-v2.zip"}, filepath.Join(t.TempDir(), "app-v2.zip"), DownloadOptions{
+		Connections:    4,
+		ExpectedSHA256: wantSHA,
+	})
+	if err != nil || res.Chunks != 4 || sawIfRange.Load() != 4 {
+		t.Fatalf("expected 4 If-Range chunks, res=%+v sawIfRange=%d err=%v", res, sawIfRange.Load(), err)
+	}
+}
+
+func TestAtomBareVersionTitleAndTruncatedXMLRejection(t *testing.T) {
+	atomXML := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from ripgrep</title>
+  <entry>
+    <title>v14.3.0</title>
+    <link rel="alternate" href="https://github.com/BurntSushi/ripgrep/releases/tag/14.3.0"/>
+    <updated>2026-12-12T00:00:00Z</updated>
+  </entry>
+</feed>`
+	items, err := StreamSearchXMLFeed(strings.NewReader(atomXML), "gh-atom", SearchQuery{Query: "ripgrep"}, 10)
+	if err != nil || len(items) != 1 || items[0].Title != "ripgrep v14.3.0" {
+		t.Fatalf("expected bare version prefixed with feed title, got items=%+v err=%v", items, err)
+	}
+
+	// Truncated XML must fail validation and never overwrite cached feed
+	badXML := filepath.Join(t.TempDir(), "trunc.xml")
+	_ = os.WriteFile(badXML, []byte(`<?xml version="1.0"?><rss><channel><item><title>Broken`), 0o644)
+	f, _ := os.Open(badXML)
+	defer f.Close()
+	st, _ := f.Stat()
+	if err := validateXMLStream(f, st.Size()); err == nil {
+		t.Fatalf("expected truncated XML feed to fail validateXMLStream")
+	}
+}
+
+func TestResolveChecksumFromURLAndSaveRuleContent(t *testing.T) {
+	payload := []byte("checksum-manifest-e2e-file")
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(wantSHA + "  tool.zip\n"))
+	}))
+	defer srv.Close()
+
+	eng := NewEngineWithOptions(Options{AllowPrivateIP: true})
+	defer eng.Close()
+
+	got, err := eng.ResolveChecksumFromURL(context.Background(), srv.URL+"/SHA256SUMS", "tool.zip")
+	if err != nil || got != wantSHA {
+		t.Fatalf("ResolveChecksumFromURL failed: got=%q err=%v", got, err)
+	}
+
+	rulesDir := t.TempDir()
+	ruleA := []byte("schema: 1\nid: rule-a\nname: A\nlinks:\n  - https://example.org\nsearch:\n  method: GET\n  path: /s\n  response_type: json\nrows:\n  path: items\nfields:\n  title:\n    path: name\n")
+	saved, cr, err := SaveRuleContent(rulesDir, "a.yaml", ruleA)
+	if err != nil || saved != "a.yaml" || cr.Raw.ID != "rule-a" {
+		t.Fatalf("SaveRuleContent failed: saved=%q cr=%+v err=%v", saved, cr, err)
+	}
+	// Same ID under a different filename must be rejected
+	if _, _, err := SaveRuleContent(rulesDir, "dup.yaml", ruleA); err == nil {
+		t.Fatalf("expected duplicate rule ID rejected across filenames")
+	}
+	// Different ID targeting an existing filename owned by another rule must be rejected
+	ruleB := bytes.ReplaceAll(ruleA, []byte("rule-a"), []byte("rule-b"))
+	if _, _, err := SaveRuleContent(rulesDir, "a.yaml", ruleB); err == nil {
+		t.Fatalf("expected clobbering existing rule filename with different ID rejected")
+	}
+}
+
+func TestRSSSchemeGuardXMLHardeningAndMultiAssetSHA256(t *testing.T) {
+	// 1. RSS item with non-HTTP scheme link must have PageURL cleared
+	rssUnsafe := `<?xml version="1.0"?><rss><channel><title>Feed</title><item><title>Demo 1.0</title><link>javascript:alert(1)</link></item></channel></rss>`
+	items, err := StreamSearchXMLFeed(strings.NewReader(rssUnsafe), "rss", SearchQuery{Query: "demo"}, 10)
+	if err != nil || len(items) != 1 || items[0].PageURL != "" {
+		t.Fatalf("expected javascript: RSS link cleared, got items=%+v err=%v", items, err)
+	}
+
+	// 2. Truncated local XML and multi-root XML must fail both StreamSearchXMLFeed and validateXMLStream
+	for _, bad := range []string{
+		`<?xml version="1.0"?><rss><channel><item><title>OK</title></item>`,
+		`<?xml version="1.0"?><rss><channel></channel></rss><extra/>`,
+	} {
+		if _, err := StreamSearchXMLFeed(strings.NewReader(bad), "rss", SearchQuery{}, 10); err == nil {
+			t.Fatalf("expected StreamSearchXMLFeed error for %q", bad)
+		}
+		p := filepath.Join(t.TempDir(), "bad.xml")
+		_ = os.WriteFile(p, []byte(bad), 0o644)
+		f, _ := os.Open(p)
+		st, _ := f.Stat()
+		err := validateXMLStream(f, st.Size())
+		_ = f.Close()
+		if err == nil {
+			t.Fatalf("expected validateXMLStream error for %q", bad)
+		}
+	}
+
+	// 3. Multi-asset releases with distinct digests must not assign asset #0's SHA-256 as item-wide SHA256
+	multiItem, ok := buildItem("github-releases", map[string][]string{
+		"title":  {"org/tool"},
+		"uris":   {"https://example.org/tool-mac.tar.gz", "https://example.org/tool-win.zip"},
+		"sha256": {strings.Repeat("a", 64), strings.Repeat("b", 64)},
+	}, time.Now().UTC())
+	if !ok || multiItem.SHA256 != "" {
+		t.Fatalf("expected empty item-wide SHA256 for multi-asset distinct digests, got %+v", multiItem)
+	}
+	singleItem, ok := buildItem("github-releases", map[string][]string{
+		"title":  {"org/tool"},
+		"uris":   {"https://example.org/tool.apk"},
+		"sha256": {strings.Repeat("c", 64)},
+	}, time.Now().UTC())
+	if !ok || singleItem.SHA256 != strings.Repeat("c", 64) {
+		t.Fatalf("expected single-asset SHA256 preserved, got %+v", singleItem)
 	}
 }

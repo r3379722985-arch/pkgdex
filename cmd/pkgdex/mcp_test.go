@@ -76,3 +76,44 @@ fields:
 		t.Fatalf("expected debug_rule .. traversal blocked, got isErr=%v text=%q", isErr, text)
 	}
 }
+
+func TestMCP2026AnnotationsUnknownToolAndCheckUpdates(t *testing.T) {
+	tmp := t.TempDir()
+	watchFile := filepath.Join(tmp, "watchlist.json")
+	feedData := filepath.Join(tmp, "feed.json")
+	_ = os.WriteFile(feedData, []byte(`{"items":[{"title":"DemoPkg","version":"3.0.0"}]}`), 0o644)
+	feedsFile := filepath.Join(tmp, "feeds.json")
+	_ = os.WriteFile(feedsFile, []byte(`[{"id":"local","url":`+strconvQuote(feedData)+`}]`), 0o644)
+	_ = os.WriteFile(watchFile, []byte(`[{"id":"demopkg","name":"DemoPkg","query":"demopkg","current_version":"2.0.0"}]`), 0o644)
+
+	cfg := mcpConfig{RulesDir: filepath.Join(tmp, "rules"), FeedsPath: feedsFile, WatchlistPath: watchFile, CacheDir: t.TempDir()}
+
+	// Unknown tool must return JSON-RPC protocol error -32602 per MCP 2026 spec
+	resp, ok := handleMCPRequest(context.Background(), rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("9"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"nonexistent_tool"}`),
+	}, cfg)
+	if !ok || resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("expected JSON-RPC -32602 for unknown tool, got %+v", resp)
+	}
+
+	// tools/list must include annotations & check_updates
+	listResp, _ := handleMCPRequest(context.Background(), rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("10"), Method: "tools/list"}, cfg)
+	rawList, _ := json.Marshal(listResp)
+	if !strings.Contains(string(rawList), `"readOnlyHint"`) || !strings.Contains(string(rawList), `"check_updates"`) {
+		t.Fatalf("expected annotations and check_updates in tools/list: %s", rawList)
+	}
+
+	// check_updates tool execution
+	text, isErr := executeMCPTool(context.Background(), "check_updates", nil, cfg)
+	if isErr || !strings.Contains(text, "update_available") {
+		t.Fatalf("check_updates failed: isErr=%v text=%s", isErr, text)
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set VERSION=1.1.3
+set VERSION=2.0.3
 
 echo [1/4] Syncing Go modules and checking gomobile/gobind...
 go mod tidy || exit /b 1

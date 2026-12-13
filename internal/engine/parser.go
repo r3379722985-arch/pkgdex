@@ -589,7 +589,10 @@ func StreamSearchFeedWithWarnings(r io.Reader, sourceID string, q SearchQuery, s
 		return nil, nil, err
 	}
 	defer cleanup()
+	return streamSearchDecodedJSON(br, sourceID, q, scanCap)
+}
 
+func streamSearchDecodedJSON(br *bufio.Reader, sourceID string, q SearchQuery, scanCap int) ([]Item, []string, error) {
 	dec := json.NewDecoder(br)
 	tok, err := dec.Token()
 	if err != nil {
@@ -1081,7 +1084,9 @@ func enrichItem(it *Item, fields map[string][]string, now time.Time) {
 		it.PageURL = first("page_url")
 	}
 	if it.SHA256 == "" {
-		it.SHA256 = strings.ToLower(strings.TrimSpace(first("sha256")))
+		if shas := normalizeLowerSlice(fields["sha256"]); len(shas) == 1 {
+			it.SHA256 = shas[0]
+		}
 	}
 	if it.SizeBytes == 0 {
 		if sz := first("size"); sz != "" {

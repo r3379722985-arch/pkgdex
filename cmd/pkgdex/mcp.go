@@ -40,6 +40,7 @@ type rpcResponse struct {
 type mcpConfig struct {
 	RulesDir       string
 	FeedsPath      string
+	WatchlistPath  string
 	CacheDir       string
 	AllowPrivateIP bool
 	DisableBreaker bool
@@ -53,6 +54,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	rulesDir := fs.String("rules", "./rules", "directory containing YAML rules")
 	feedsPath := fs.String("feeds", "./feeds.json", "path to JSON feeds list")
+	watchPath := fs.String("watchlist", "./watchlist.json", "path to watchlist file")
 	cacheDir := fs.String("cache", defaultCache, "directory for ETag/TTL feed cache")
 	allowPrivate := fs.Bool("allow-private", false, "allow private/loopback target IPs")
 	noBreaker := fs.Bool("no-breaker", false, "disable per-source failure cooldown")
@@ -76,6 +78,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cfg := mcpConfig{
 		RulesDir:       *rulesDir,
 		FeedsPath:      *feedsPath,
+		WatchlistPath:  *watchPath,
 		CacheDir:       *cacheDir,
 		AllowPrivateIP: *allowPrivate,
 		DisableBreaker: *noBreaker,
@@ -167,13 +170,19 @@ func handleMCPRequest(ctx context.Context, req rpcRequest, cfg mcpConfig) (rpcRe
 				"tools": []map[string]any{
 					{
 						"name":        "search_packages",
-						"description": "Search packages and releases across configured YAML scraping rules and JSON feeds.",
+						"description": "Search packages and releases across configured YAML scraping rules, JSON/F-Droid feeds, and RSS/Atom feeds.",
+						"annotations": map[string]any{
+							"readOnlyHint":    true,
+							"destructiveHint": false,
+							"idempotentHint":  true,
+							"openWorldHint":   true,
+						},
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
 								"query":    map[string]any{"type": "string", "description": "Software or package name"},
 								"platform": map[string]any{"type": "string", "description": "Optional OS filter (windows, linux, macos, android)"},
-								"limit":    map[string]any{"type": "integer", "description": "Max items to return (default 15)"},
+								"limit":    map[string]any{"type": "integer", "description": "Max items to return (default 15, max 200)"},
 								"check":    map[string]any{"type": "boolean", "description": "Probe links via HEAD/Range to drop dead URLs"},
 							},
 							"required": []string{"query"},
@@ -182,25 +191,52 @@ func handleMCPRequest(ctx context.Context, req rpcRequest, cfg mcpConfig) (rpcRe
 					{
 						"name":        "validate_rules",
 						"description": "Validate all YAML rules in the configured rules directory.",
+						"annotations": map[string]any{
+							"readOnlyHint":    true,
+							"destructiveHint": false,
+							"idempotentHint":  true,
+							"openWorldHint":   false,
+						},
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"rules_dir": map[string]any{"type": "string", "description": "Optional override rules directory"},
+								"rules_dir": map[string]any{"type": "string", "description": "Optional subdirectory inside configured rules directory"},
 							},
 						},
 					},
 					{
 						"name":        "debug_rule",
-						"description": "Trace extraction and filter pipeline for a single YAML rule file.",
+						"description": "Trace extraction and filter pipeline for a single YAML rule file inside configured rules directory.",
+						"annotations": map[string]any{
+							"readOnlyHint":    true,
+							"destructiveHint": false,
+							"idempotentHint":  true,
+							"openWorldHint":   true,
+						},
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"rule_file": map[string]any{"type": "string", "description": "Path to YAML rule file"},
+								"rule_file": map[string]any{"type": "string", "description": "Relative YAML rule file path inside rules directory"},
 								"query":     map[string]any{"type": "string", "description": "Test search query"},
 								"platform":  map[string]any{"type": "string", "description": "Optional platform"},
-								"rows":      map[string]any{"type": "integer", "description": "Max rows to trace (default 3)"},
+								"rows":      map[string]any{"type": "integer", "description": "Max rows to trace (default 3, max 20)"},
 							},
 							"required": []string{"rule_file", "query"},
+						},
+					},
+					{
+						"name":        "check_updates",
+						"description": "Check all tracked packages in watchlist.json for newer releases.",
+						"annotations": map[string]any{
+							"readOnlyHint":    false,
+							"destructiveHint": false,
+							"idempotentHint":  true,
+							"openWorldHint":   true,
+						},
+						"inputSchema": map[string]any{
+							"type":                 "object",
+							"properties":           map[string]any{},
+							"additionalProperties": false,
 						},
 					},
 				},
@@ -214,6 +250,9 @@ func handleMCPRequest(ctx context.Context, req rpcRequest, cfg mcpConfig) (rpcRe
 		}
 		if err := decodeOptionalJSON(req.Params, &call); err != nil || strings.TrimSpace(call.Name) == "" {
 			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}}, true
+		}
+		if !isKnownMCPTool(call.Name) {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("Unknown tool: %s", call.Name)}}, true
 		}
 		text, isErr := executeMCPTool(ctx, call.Name, call.Arguments, cfg)
 		return rpcResponse{
@@ -289,6 +328,15 @@ func isPathInside(base, target string, allowEqual bool) bool {
 		return allowEqual
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func isKnownMCPTool(name string) bool {
+	switch name {
+	case "search_packages", "validate_rules", "debug_rule", "check_updates":
+		return true
+	default:
+		return false
+	}
 }
 
 func executeMCPTool(ctx context.Context, name string, rawArgs json.RawMessage, cfg mcpConfig) (string, bool) {
@@ -411,6 +459,34 @@ func executeMCPTool(ctx context.Context, name string, rawArgs json.RawMessage, c
 			return fmt.Sprintf("debug failed: %v", err), true
 		}
 		b, _ := json.MarshalIndent(rep, "", "  ")
+		return string(b), false
+
+	case "check_updates":
+		watchPath := cfg.WatchlistPath
+		if strings.TrimSpace(watchPath) == "" {
+			watchPath = "./watchlist.json"
+		}
+		list, err := engine.LoadWatchlist(watchPath)
+		if err != nil {
+			return fmt.Sprintf("load watchlist failed: %v", err), true
+		}
+		rules, err := engine.LoadRulesDir(cfg.RulesDir, false)
+		if err != nil {
+			return fmt.Sprintf("load rules failed: %v", err), true
+		}
+		feeds, err := engine.LoadFeedsFile(cfg.FeedsPath, false)
+		if err != nil {
+			return fmt.Sprintf("load feeds failed: %v", err), true
+		}
+		eng := engine.NewEngineWithOptions(engine.Options{
+			AllowPrivateIP: cfg.AllowPrivateIP,
+			DisableBreaker: cfg.DisableBreaker,
+			AllowedEnv:     cfg.AllowedEnv,
+		})
+		defer eng.Close()
+		checked := eng.CheckWatchlist(ctx, rules, feeds, cfg.CacheDir, list, 4)
+		_ = engine.SaveWatchlist(watchPath, checked)
+		b, _ := json.MarshalIndent(map[string]any{"count": len(checked), "entries": checked}, "", "  ")
 		return string(b), false
 
 	default:

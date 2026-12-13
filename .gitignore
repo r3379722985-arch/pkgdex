@@ -1,10 +1,12 @@
 /pkgdex
-/pkgdex.exe
+pkgdex.exe
 *.exe
 *.test
 *.out
 *.apk
 .pkgdex-cache/
+downloads/
+watchlist.json
 android/.gradle/
 android/build/
 android/app/build/

@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_IMPORT_FILE = 1001;
     private static final String PREFS_NAME = "pkgdex_prefs";
-    private static final String KEY_SEEDED = "seeded_v2";
+    private static final String KEY_SEEDED = "seeded_v3";
 
     private static final String[] PLATFORMS = {"", "android", "windows", "linux", "macos"};
     private static final String[] PLATFORM_LABELS = {"全部平台", "Android", "Windows", "Linux", "macOS"};
@@ -425,7 +425,7 @@ public class MainActivity extends Activity {
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle("信源管理（点击条目可删除）")
-                .setPositiveButton("添加订阅URL", (d, w) -> showAddFeedUrlDialog())
+                .setPositiveButton("添加订阅/规则URL", (d, w) -> showAddSourceChooser())
                 .setNegativeButton("关闭", null);
 
         if (labels.isEmpty()) {
@@ -469,6 +469,78 @@ public class MainActivity extends Activity {
         builder.show();
     }
 
+    private void showAddSourceChooser() {
+        String[] opts = {"添加 JSON / RSS / Atom 订阅 URL", "在线同步 YAML 规则 / 清单 URL", "重置信源熔断状态"};
+        new AlertDialog.Builder(this)
+                .setTitle("添加或维护信源")
+                .setItems(opts, (d, which) -> {
+                    if (which == 0) {
+                        showAddFeedUrlDialog();
+                    } else if (which == 1) {
+                        showSyncRuleUrlDialog();
+                    } else {
+                        try {
+                            Mobile.resetBreaker(cacheDir.getAbsolutePath(), "");
+                            toast("已重置全部熔断状态");
+                        } catch (Exception e) {
+                            toast("重置失败: " + e.getMessage());
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showSyncRuleUrlDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+
+        EditText etUrl = new EditText(this);
+        etUrl.setHint("YAML 规则或 JSON 规则清单链接（https://...）");
+        etUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        etUrl.setSingleLine(true);
+        box.addView(etUrl);
+
+        new AlertDialog.Builder(this)
+                .setTitle("在线同步规则")
+                .setView(box)
+                .setPositiveButton("同步", (d, w) -> {
+                    String url = etUrl.getText().toString().trim();
+                    String low = url.toLowerCase(Locale.ROOT);
+                    if (!low.startsWith("http://") && !low.startsWith("https://")) {
+                        toast("请输入有效的 http:// 或 https:// 链接");
+                        return;
+                    }
+                    tvStatus.setText("正在同步规则...");
+                    executor.execute(() -> {
+                        try {
+                            String resJson = Mobile.syncRules(url, rulesDir.getAbsolutePath(), 30);
+                            JSONObject obj = new JSONObject(resJson);
+                            JSONArray saved = obj.optJSONArray("saved");
+                            int cnt = saved != null ? saved.length() : 0;
+                            mainHandler.post(() -> {
+                                updateIdleStatus();
+                                toast("已同步并校验通过 " + cnt + " 条规则");
+                            });
+                        } catch (Exception e) {
+                            final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                            mainHandler.post(() -> {
+                                updateIdleStatus();
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("同步失败")
+                                        .setMessage(msg)
+                                        .setPositiveButton("确定", null)
+                                        .show();
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void showAddFeedUrlDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -480,7 +552,7 @@ public class MainActivity extends Activity {
         etName.setSingleLine(true);
 
         EditText etUrl = new EditText(this);
-        etUrl.setHint("JSON 订阅链接（https://...）");
+        etUrl.setHint("JSON / RSS / Atom 订阅链接（https://...）");
         etUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         etUrl.setSingleLine(true);
 
@@ -488,7 +560,7 @@ public class MainActivity extends Activity {
         box.addView(etUrl);
 
         new AlertDialog.Builder(this)
-                .setTitle("添加 JSON 订阅")
+                .setTitle("添加 JSON / RSS 订阅")
                 .setView(box)
                 .setPositiveButton("添加", (d, w) -> {
                     String name = etName.getText().toString().trim();

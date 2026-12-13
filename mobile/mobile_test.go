@@ -88,3 +88,9 @@ func TestValidateCatalogAndCancelSearch(t *testing.T) {
 
 	CancelSearch() // no-op when idle must not panic
 }
+
+func TestResetBreakerNoError(t *testing.T) {
+	if err := ResetBreaker(t.TempDir(), ""); err != nil {
+		t.Fatalf("ResetBreaker failed: %v", err)
+	}
+}

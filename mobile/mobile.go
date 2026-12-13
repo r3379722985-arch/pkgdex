@@ -198,3 +198,39 @@ func DebugRule(rulePath, query, platform string, maxRows, timeoutSec int32) (str
 	}
 	return string(b), nil
 }
+
+// SyncRules downloads and validates a YAML rule or JSON rule manifest into rulesDir, returning JSON summary.
+func SyncRules(sourceURL, rulesDir string, timeoutSec int32) (string, error) {
+	sourceURL = strings.TrimSpace(sourceURL)
+	if sourceURL == "" {
+		return "", fmt.Errorf("sync url is required")
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	eng := engine.NewEngine()
+	defer eng.Close()
+
+	res, err := eng.SyncRules(ctx, sourceURL, rulesDir)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(map[string]any{
+		"saved":   res.Saved,
+		"skipped": res.Skipped,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ResetBreaker clears failure cooldown state for sourceID (or all sources when sourceID is empty).
+func ResetBreaker(cacheDir, sourceID string) error {
+	cb := engine.LoadCircuitBreaker(cacheDir)
+	cb.Reset(strings.TrimSpace(sourceID))
+	return cb.Save()
+}
